@@ -7,23 +7,8 @@
         return;
     }
 %>
-<%@page import="org.json.JSONObject"%>
-<%@page import="org.json.JSONArray"%>
-<%@page import="java.net.HttpURLConnection"%>
-<%@page import="java.net.URL"%>
-<%@page import="java.io.BufferedReader"%>
-<%@page import="java.io.InputStreamReader"%>
-<%@page import="java.io.StringWriter"%>
-<%@page import="java.io.PrintWriter"%>
-<%@page import="javax.net.ssl.*"%>
-<%@page import="java.security.cert.X509Certificate"%>
-<%@page import="java.util.regex.Pattern"%>
-<%@page import="java.util.regex.Matcher"%>
-<%@ page import="java.sql.*,java.time.LocalTime,java.time.LocalDate,java.util.Date"%>
-<%@ page import="javax.sql.*"%>
-<%@ page import="javax.naming.*"%>
-<%@ page import="java.util.*,java.util.stream.Collectors,java.time.LocalDate, java.time.format.DateTimeFormatter"%>
-<%@ page import="java.text.*"%>
+<%@page import="java.sql.*,java.time.LocalTime,java.time.LocalDate,java.util.Date"%>
+<%@page import="java.util.*,java.text.*"%>
 <%@page import="com.jdbc.DBUtilityAuto"%>
 <%
     // ✅ Session check
@@ -36,19 +21,20 @@
     response.setHeader("Cache-Control", "no-cache, no-store, must-revalidate, private");
     response.setHeader("Pragma", "no-cache");
     response.setDateHeader("Expires", 0);
-    response.setHeader("Surrogate-Control", "no-store");
-    request.setAttribute("pageLoadTime", System.currentTimeMillis());
 
     Timestamp startTs = null;
     Timestamp endTs = null;
+    Timestamp snappedStartTs = null;
+    Timestamp snappedEndTs = null;
     String runTimeDisplay = "No data";
     String fromDateTime = "";
     String toDateTime = "";
     String flagStatus = "DR";
+    boolean fallbackApplied = false;
+    int slotsIncluded = 0;
 
     Map<String, String> brokerMapping = new HashMap<>();
     Map<String, String> portMapping = new HashMap<>();
-    Map<String, Integer> brokerOrderMapping = new HashMap<>();
     Map<String, List<String>> brokerIPMapping = new HashMap<>();
     List<Map<String, Object>> brokerDataList = new ArrayList<>();
     List<Map<String, String>> impactedServersList = new ArrayList<>();
@@ -64,15 +50,6 @@
     int impactedServers = 0;
     int isolatedServers = 0;
 
-    // ---- Slow request (> threshold sec) data — only DISPLAY, status logic unchanged ----
-    int slowThresholdSec = 50;                                   // fallback; real value comes from SLOW_THRESHOLD column
-    boolean slowDataAvailable = true;                            // false if new columns not created yet
-    Map<String, Integer> slowCountMap = new HashMap<>();         // key: broker|ip -> slow request count
-    List<Map<String, String>> slowServersList = new ArrayList<>();
-    int slowServersCount = 0;
-    int slowBrokersCount = 0;
-    int totalSlowRequests = 0;
-
     Connection reportConn = null;
     try {
         reportConn = DBUtilityAuto.getReportDBConnection();
@@ -80,8 +57,8 @@
         String fromParam = request.getParameter("fromDateTime");
         String toParam = request.getParameter("toDateTime");
 
-        if (fromParam == null || toParam == null || fromParam.isEmpty() || toParam.isEmpty()) {
-            String latestSql = "SELECT MAX(RUN_START) AS MAX_START FROM SYS_BROKER_HOURLY_STATS";
+        if (fromParam == null || toParam == null || fromParam.trim().isEmpty() || toParam.trim().isEmpty()) {
+            String latestSql = "SELECT MAX(RUN_START) AS MAX_START FROM EXP_BROKER_HOURLY_STATS";
             try (Statement stmt = reportConn.createStatement();
                  ResultSet rs = stmt.executeQuery(latestSql)) {
                 if (rs.next()) {
@@ -90,9 +67,8 @@
                         Calendar cal = Calendar.getInstance();
                         cal.setTime(maxStart);
                         cal.add(Calendar.HOUR_OF_DAY, 1);
-                        Timestamp maxEnd = new Timestamp(cal.getTimeInMillis());
                         startTs = maxStart;
-                        endTs = maxEnd;
+                        endTs = new Timestamp(cal.getTimeInMillis());
                     }
                 }
             }
@@ -106,44 +82,69 @@
                 startTs = new Timestamp(cal.getTimeInMillis());
             }
         } else {
-            SimpleDateFormat isoFmt = new SimpleDateFormat("yyyy-MM-dd'T'HH:mm");
-            java.util.Date startDate = isoFmt.parse(fromParam);
-            java.util.Date endDate = isoFmt.parse(toParam);
-            startTs = new Timestamp(startDate.getTime());
-            endTs = new Timestamp(endDate.getTime());
+            try {
+                SimpleDateFormat isoFmt = new SimpleDateFormat("yyyy-MM-dd'T'HH:mm");
+                java.util.Date startDate = isoFmt.parse(fromParam.trim());
+                java.util.Date endDate = isoFmt.parse(toParam.trim());
+                startTs = new Timestamp(startDate.getTime());
+                endTs = new Timestamp(endDate.getTime());
+                if (endTs.before(startTs) || endTs.equals(startTs)) {
+                    Calendar calFix = Calendar.getInstance();
+                    calFix.setTime(endTs);
+                    calFix.add(Calendar.HOUR_OF_DAY, 1);
+                    endTs = new Timestamp(calFix.getTimeInMillis());
+                }
+            } catch (ParseException pe) {
+                Calendar cal = Calendar.getInstance();
+                cal.set(Calendar.MINUTE, 0);
+                cal.set(Calendar.SECOND, 0);
+                cal.set(Calendar.MILLISECOND, 0);
+                endTs = new Timestamp(cal.getTimeInMillis());
+                cal.add(Calendar.HOUR_OF_DAY, -1);
+                startTs = new Timestamp(cal.getTimeInMillis());
+            }
+        }
+
+        // Snap to 10-min
+        Calendar snapStart = Calendar.getInstance();
+        snapStart.setTime(startTs);
+        snapStart.set(Calendar.MINUTE, (snapStart.get(Calendar.MINUTE) / 10) * 10);
+        snapStart.set(Calendar.SECOND, 0);
+        snapStart.set(Calendar.MILLISECOND, 0);
+        snappedStartTs = new Timestamp(snapStart.getTimeInMillis());
+
+        Calendar snapEnd = Calendar.getInstance();
+        snapEnd.setTime(endTs);
+        snapEnd.set(Calendar.MINUTE, (snapEnd.get(Calendar.MINUTE) / 10) * 10);
+        snapEnd.set(Calendar.SECOND, 0);
+        snapEnd.set(Calendar.MILLISECOND, 0);
+        snappedEndTs = new Timestamp(snapEnd.getTimeInMillis());
+
+        if (!snappedEndTs.after(snappedStartTs)) {
+            Calendar c = Calendar.getInstance();
+            c.setTime(snappedEndTs);
+            c.add(Calendar.MINUTE, 10);
+            snappedEndTs = new Timestamp(c.getTimeInMillis());
         }
 
         SimpleDateFormat displayFmt = new SimpleDateFormat("dd-MM-yyyy HH:mm");
-        runTimeDisplay = displayFmt.format(new Date(startTs.getTime())) + " to " + displayFmt.format(new Date(endTs.getTime()));
-        SimpleDateFormat inputFmt = new SimpleDateFormat("yyyy-MM-dd'T'HH:mm");
-        fromDateTime = inputFmt.format(new Date(startTs.getTime()));
-        toDateTime = inputFmt.format(new Date(endTs.getTime()));
+        runTimeDisplay = displayFmt.format(new Date(snappedStartTs.getTime())) + " to " + displayFmt.format(new Date(snappedEndTs.getTime()));
 
-        // SYS broker-port mapping
-        String mappingQuery = "SELECT BROKER_NAME, SYS_PORT, MAPPED_PORT FROM SYS_BROKER_PORT_MAPPING";
+        // Broker mapping
         try (Statement stmt = reportConn.createStatement();
-             ResultSet rs = stmt.executeQuery(mappingQuery)) {
+             ResultSet rs = stmt.executeQuery("SELECT BROKER_NAME, EXP_PORT, MAPPED_PORT FROM EXP_BROKER_PORT_MAPPING")) {
             while (rs.next()) {
                 String broker = rs.getString("BROKER_NAME");
-                String sysPort = rs.getString("SYS_PORT");
+                String expPort = rs.getString("EXP_PORT");
                 String mappedPort = rs.getString("MAPPED_PORT");
-                if (broker != null && sysPort != null && mappedPort != null) {
-                    brokerMapping.put(broker.trim(), sysPort.trim());
+                if (broker != null && expPort != null && mappedPort != null) {
+                    brokerMapping.put(broker.trim(), expPort.trim());
                     portMapping.put(broker.trim(), mappedPort.trim());
                 }
             }
         }
 
-        String orderQuery = "SELECT BROKER_NAME, ORDER_NUMBER FROM SYS_BROKER_PORT_MAPPING";
-        try (Statement stmt = reportConn.createStatement();
-             ResultSet rs = stmt.executeQuery(orderQuery)) {
-            while (rs.next()) {
-                String broker = rs.getString("BROKER_NAME");
-                int order = rs.getInt("ORDER_NUMBER");
-                if (broker != null) brokerOrderMapping.put(broker.trim(), order);
-            }
-        }
-
+        // Flag status
         try (Statement stmt = reportConn.createStatement();
              ResultSet rs = stmt.executeQuery("SELECT FLAG FROM connection_master")) {
             if (rs.next()) {
@@ -152,12 +153,12 @@
             }
         }
 
-        String ipQuery = "SELECT DISTINCT a.SYS_IP, a.SYS_BROKER_NAME FROM SYS_IP_BROKER_DETAILS a ORDER BY a.SYS_BROKER_NAME, a.SYS_IP";
+        // IP mapping
         try (Statement stmt = reportConn.createStatement();
-             ResultSet rs = stmt.executeQuery(ipQuery)) {
+             ResultSet rs = stmt.executeQuery("SELECT DISTINCT a.EXP_IP, a.BROKER_NAME FROM EXP_IP_BROKER_DETAILS a ORDER BY a.BROKER_NAME, a.EXP_IP")) {
             while (rs.next()) {
-                String broker = rs.getString("SYS_BROKER_NAME");
-                String ip = rs.getString("SYS_IP");
+                String broker = rs.getString("BROKER_NAME");
+                String ip = rs.getString("EXP_IP");
                 if (broker == null || ip == null) continue;
                 broker = broker.trim(); ip = ip.trim();
                 boolean include = false;
@@ -177,13 +178,21 @@
             }
         }
 
-        brokerDataList.clear();
-        String brokerStatsSQL = "SELECT BROKER, PORT, TOTAL_HITS, HEALTHY_SERVERS, WARNING_SERVERS, " +
-                "CRITICAL_SERVERS, ISOLATED_SERVERS, TOTAL_SERVERS, STATUS " +
-                "FROM SYS_BROKER_HOURLY_STATS WHERE RUN_START = ? AND RUN_END = ?";
+        // Broker stats
+        String brokerStatsSQL = "SELECT BROKER, PORT, " +
+            "SUM(TOTAL_HITS) AS TOTAL_HITS, " +
+            "SUM(HEALTHY_SERVERS) AS HEALTHY_SERVERS, " +
+            "SUM(WARNING_SERVERS) AS WARNING_SERVERS, " +
+            "SUM(CRITICAL_SERVERS) AS CRITICAL_SERVERS, " +
+            "SUM(ISOLATED_SERVERS) AS ISOLATED_SERVERS, " +
+            "MAX(TOTAL_SERVERS) AS TOTAL_SERVERS, " +
+            "COUNT(*) AS SLOT_COUNT " +
+            "FROM EXP_BROKER_HOURLY_STATS WHERE RUN_START >= ? AND RUN_START <= ? " +
+            "GROUP BY BROKER, PORT ORDER BY BROKER";
+
         try (PreparedStatement ps = reportConn.prepareStatement(brokerStatsSQL)) {
-            ps.setTimestamp(1, startTs);
-            ps.setTimestamp(2, endTs);
+            ps.setTimestamp(1, snappedStartTs);
+            ps.setTimestamp(2, snappedEndTs);
             try (ResultSet rs = ps.executeQuery()) {
                 while (rs.next()) {
                     Map<String, Object> brokerData = new HashMap<>();
@@ -195,7 +204,13 @@
                     int critical = rs.getInt("CRITICAL_SERVERS");
                     int isolated = rs.getInt("ISOLATED_SERVERS");
                     int totalServersRow = rs.getInt("TOTAL_SERVERS");
-                    String status = rs.getString("STATUS");
+                    int slotCount = rs.getInt("SLOT_COUNT");
+
+                    String status;
+                    if (critical > 0) status = "critical";
+                    else if (warning > 0) status = "warning";
+                    else if (isolated > 0) status = "isolated";
+                    else status = "healthy";
 
                     List<String> ipList = brokerIPMapping.getOrDefault(broker, new ArrayList<>());
                     brokerData.put("broker", broker);
@@ -208,21 +223,23 @@
                     brokerData.put("isolatedCount", isolated);
                     brokerData.put("serverCount", totalServersRow);
                     brokerData.put("ipList", ipList);
+                    brokerData.put("slotCount", slotCount);
                     brokerDataList.add(brokerData);
                 }
             }
         }
 
-        impactedServersList.clear();
-        isolatedServersList.clear();
-        criticalServersByBroker.clear();
-        Map<String, Map<String, String>> allServerStats = new HashMap<>();
+        if (!brokerDataList.isEmpty()) slotsIncluded = (Integer) brokerDataList.get(0).get("slotCount");
 
-        String impactedSQL = "SELECT BROKER, IP, HITS, STATUS FROM SYS_IMPACTED_SERVERS_HOURLY " +
-                "WHERE RUN_START = ? AND RUN_END = ? ORDER BY STATUS, BROKER";
+        // Impacted servers
+        Map<String, Map<String, String>> allServerStats = new HashMap<>();
+        String impactedSQL = "SELECT BROKER, IP, SUM(HITS) AS HITS, MAX(STATUS) AS STATUS " +
+            "FROM EXP_IMPACTED_SERVERS_HOURLY WHERE RUN_START >= ? AND RUN_START <= ? " +
+            "GROUP BY BROKER, IP ORDER BY BROKER, IP";
+
         try (PreparedStatement ps = reportConn.prepareStatement(impactedSQL)) {
-            ps.setTimestamp(1, startTs);
-            ps.setTimestamp(2, endTs);
+            ps.setTimestamp(1, snappedStartTs);
+            ps.setTimestamp(2, snappedEndTs);
             try (ResultSet rs = ps.executeQuery()) {
                 while (rs.next()) {
                     String broker = rs.getString("BROKER");
@@ -255,49 +272,11 @@
             }
         }
 
-        // ---- Slow servers (requests > threshold sec). Separate query + own try/catch:
-        //      if the new columns are not there yet, the rest of the page still works. ----
-        String slowSQL = "SELECT BROKER, IP, ABOVE_5S_COUNT, SLOW_THRESHOLD FROM SYS_IMPACTED_SERVERS_HOURLY " +
-                "WHERE RUN_START = ? AND RUN_END = ? AND ABOVE_5S_COUNT > 0 ORDER BY ABOVE_5S_COUNT DESC";
-        try (PreparedStatement ps = reportConn.prepareStatement(slowSQL)) {
-            ps.setTimestamp(1, startTs);
-            ps.setTimestamp(2, endTs);
-            try (ResultSet rs = ps.executeQuery()) {
-                Set<String> slowBrokerSet = new HashSet<>();
-                while (rs.next()) {
-                    String broker = rs.getString("BROKER");
-                    String ip = rs.getString("IP");
-                    int slowCount = rs.getInt("ABOVE_5S_COUNT");
-                    int thr = rs.getInt("SLOW_THRESHOLD");
-                    if (!rs.wasNull() && thr > 0) slowThresholdSec = thr;
-                    if (broker == null || ip == null) continue;
-
-                    slowCountMap.put(broker + "|" + ip, slowCount);
-                    slowBrokerSet.add(broker);
-                    totalSlowRequests += slowCount;
-
-                    String[] p = ip.split("\\.");
-                    Map<String, String> s = new HashMap<>();
-                    s.put("broker", broker);
-                    s.put("ip", ip);
-                    s.put("displayIP", p.length >= 4 ? p[2] + "." + p[3] : ip);
-                    s.put("slow", String.valueOf(slowCount));
-                    slowServersList.add(s);
-                }
-                slowServersCount = slowServersList.size();
-                slowBrokersCount = slowBrokerSet.size();
-            }
-        } catch (SQLException se) {
-            slowDataAvailable = false;
-            System.err.println("[SYS JSP] Slow-request columns not available: " + se.getMessage());
-        }
-
+        // Attach server list to broker data
         for (Map<String, Object> brokerData : brokerDataList) {
             String broker = (String) brokerData.get("broker");
             List<String> ipList = (List<String>) brokerData.get("ipList");
             List<Map<String, String>> serverList = new ArrayList<>();
-            int brokerSlowServers = 0;
-            int brokerSlowRequests = 0;
             for (String ip : ipList) {
                 String key = broker + "|" + ip;
                 Map<String, String> stats = allServerStats.get(key);
@@ -312,25 +291,19 @@
                 serverInfo.put("displayIP", ip.split("\\.")[2] + "." + ip.split("\\.")[3]);
                 serverInfo.put("status", status);
                 serverInfo.put("hits", hits);
-                int slow = slowCountMap.getOrDefault(key, 0);
-                serverInfo.put("slow", String.valueOf(slow));
-                if (slow > 0) { brokerSlowServers++; brokerSlowRequests += slow; }
                 serverList.add(serverInfo);
             }
             brokerData.put("serverList", serverList);
-            brokerData.put("slowServers", brokerSlowServers);
-            brokerData.put("slowRequests", brokerSlowRequests);
         }
 
+        // Sort brokers
         brokerDataList.sort((a, b) -> {
             String statusA = (String) a.get("brokerStatus");
             String statusB = (String) b.get("brokerStatus");
             int priorityA = statusA.equals("isolated") ? 0 : statusA.equals("critical") ? 1 : statusA.equals("warning") ? 2 : 3;
             int priorityB = statusB.equals("isolated") ? 0 : statusB.equals("critical") ? 1 : statusB.equals("warning") ? 2 : 3;
             if (priorityA != priorityB) return Integer.compare(priorityA, priorityB);
-            int hitsA = (Integer) a.get("totalHits");
-            int hitsB = (Integer) b.get("totalHits");
-            return Integer.compare(hitsB, hitsA);
+            return Integer.compare((Integer) b.get("totalHits"), (Integer) a.get("totalHits"));
         });
 
         totalBrokers = brokerDataList.size();
@@ -350,10 +323,36 @@
             else if ("healthy".equals(status)) healthyBrokers++;
         }
 
+        // Date format for inputs
+        SimpleDateFormat inputFmt = new SimpleDateFormat("yyyy-MM-dd'T'HH:mm");
+        fromDateTime = inputFmt.format(new Date(snappedStartTs.getTime()));
+        toDateTime = inputFmt.format(new Date(snappedEndTs.getTime()));
+
     } catch (Exception e) {
         e.printStackTrace();
     } finally {
         if (reportConn != null) try { reportConn.close(); } catch (SQLException e) {}
+    }
+
+    // ✅ FIXED: jsBrokerMap — simple, no setLength, no errors
+    StringBuilder jsBrokerMap = new StringBuilder();
+    if (criticalServersByBroker != null && !criticalServersByBroker.isEmpty()) {
+        int brokerIndex = 0;
+        for (Map.Entry<String, List<String>> entry : criticalServersByBroker.entrySet()) {
+            if (brokerIndex > 0) jsBrokerMap.append(",");
+            String broker = entry.getKey();
+            broker = broker.replace("\\", "\\\\").replace("'", "\\'").replace("\"", "&quot;");
+            jsBrokerMap.append("\"").append(broker).append("\":[");
+            List<String> ips = entry.getValue();
+            for (int i = 0; i < ips.size(); i++) {
+                if (i > 0) jsBrokerMap.append(",");
+                String ip = ips.get(i);
+                ip = ip.replace("\\", "\\\\").replace("'", "\\'").replace("\"", "&quot;");
+                jsBrokerMap.append("\"").append(ip).append("\"");
+            }
+            jsBrokerMap.append("]");
+            brokerIndex++;
+        }
     }
 %>
 <!DOCTYPE html>
@@ -361,202 +360,100 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate">
-    <meta http-equiv="Pragma" content="no-cache">
-    <meta http-equiv="Expires" content="0">
-    <title>SYS Server Broker Monitoring</title>
-    <meta http-equiv="refresh" content="600">
-    <link rel='stylesheet' href='<%=request.getContextPath()%>/css/bootstrap-expsys.css'>
-    <link rel='stylesheet' href='<%=request.getContextPath()%>/css/dataTables.bootstrap4.min-expsys.css'>
-    <link rel='stylesheet' href='<%=request.getContextPath()%>/css/buttons.bootstrap4.min-expsys.css'>
-    <link rel="stylesheet" href="<%=request.getContextPath()%>/css/expsys-css2.css">
+    <title>EXP Broker Monitor</title>
     <link rel="stylesheet" href="<%=request.getContextPath()%>/css/expsys-all.min.css">
     <style>
-        /* ✅ Font Awesome regular fix — alag CSS se aa raha hai, isliye map karo */
-        @font-face {
-            font-family: "Font Awesome 6 Free";
-            font-style: normal;
-            font-weight: 400;
-            font-display: block;
-            src: url("<%=request.getContextPath()%>/css/webfonts/fa-regular-400.woff2") format("woff2"),
-                 url("<%=request.getContextPath()%>/css/webfonts/fa-regular-400.ttf") format("truetype");
-        }
-
         :root, [data-theme="light"] {
-            --primary: #F86F03;
-            --primary-dark: #E85D00;
-            --primary-light: #FFA41B;
-            --success: #10b981;
-            --warning: #f59e0b;
-            --danger: #ef4444;
-            --isolated: #8b5cf6;
-            --info: #0ea5e9;
-            --slow: #db2777;
-            --slow-soft: rgba(219, 39, 119, 0.12);
-
-            --bg-body: transparent;
-            --bg-card: #ffffff;
-            --bg-elevated: #f8fafc;
-            --bg-hover: #f1f5f9;
-            --bg-header: #ffffff;
-            --bg-footer: #f8fafc;
-
-            --text-primary: #0f172a;
-            --text-secondary: #334155;
-            --text-muted: #64748b;
-            --text-faint: #94a3b8;
-
-            --border: #e2e8f0;
-            --border-strong: #cbd5e1;
-
-            --shadow-sm: 0 1px 3px 0 rgba(15, 23, 42, 0.08), 0 1px 2px -1px rgba(15, 23, 42, 0.04);
-            --shadow-md: 0 4px 12px -2px rgba(15, 23, 42, 0.12), 0 2px 6px -2px rgba(15, 23, 42, 0.06);
-            --shadow-lg: 0 12px 28px -6px rgba(15, 23, 42, 0.16), 0 4px 12px -4px rgba(15, 23, 42, 0.08);
-
-            --scrollbar-track: #f1f5f9;
-            --scrollbar-thumb: #cbd5e1;
+            --primary: #F86F03; --primary-dark: #E85D00; --primary-light: #FFA41B;
+            --success: #10b981; --warning: #f59e0b; --danger: #ef4444;
+            --isolated: #8b5cf6; --info: #0ea5e9;
+            --bg-card: #ffffff; --bg-elevated: #f8fafc; --bg-hover: #f1f5f9; --bg-footer: #f8fafc;
+            --text-primary: #0f172a; --text-secondary: #334155; --text-muted: #64748b; --text-faint: #94a3b8;
+            --border: #e2e8f0; --border-strong: #cbd5e1;
+            --shadow-sm: 0 1px 3px 0 rgba(15, 23, 42, 0.08);
+            --shadow-md: 0 4px 12px -2px rgba(15, 23, 42, 0.12);
+            --shadow-lg: 0 12px 28px -6px rgba(15, 23, 42, 0.16);
+            --scrollbar-track: #f1f5f9; --scrollbar-thumb: #cbd5e1;
         }
-
         [data-theme="dark"] {
-            --primary: #FF9A3D;
-            --primary-dark: #F86F03;
-            --primary-light: #FFA41B;
-            --success: #34d399;
-            --warning: #fbbf24;
-            --danger: #f87171;
-            --isolated: #a78bfa;
-            --info: #38bdf8;
-            --slow: #f472b6;
-            --slow-soft: rgba(244, 114, 182, 0.16);
-
-            --bg-body: transparent;
-            --bg-card: #1e293b;
-            --bg-elevated: #293548;
-            --bg-hover: #334155;
-            --bg-header: #1a2332;
-            --bg-footer: #172032;
-
-            --text-primary: #f1f5f9;
-            --text-secondary: #cbd5e1;
-            --text-muted: #94a3b8;
-            --text-faint: #64748b;
-
-            --border: #334155;
-            --border-strong: #475569;
-
-            --shadow-sm: 0 1px 3px 0 rgba(0, 0, 0, 0.4), 0 1px 2px -1px rgba(0, 0, 0, 0.3);
-            --shadow-md: 0 4px 12px -2px rgba(0, 0, 0, 0.5), 0 2px 6px -2px rgba(0, 0, 0, 0.3);
-            --shadow-lg: 0 12px 28px -6px rgba(0, 0, 0, 0.6), 0 4px 12px -4px rgba(0, 0, 0, 0.4);
-
-            --scrollbar-track: #1e293b;
-            --scrollbar-thumb: #475569;
+            --primary: #FF9A3D; --primary-dark: #F86F03; --primary-light: #FFA41B;
+            --success: #34d399; --warning: #fbbf24; --danger: #f87171;
+            --isolated: #a78bfa; --info: #38bdf8;
+            --bg-card: #1e293b; --bg-elevated: #293548; --bg-hover: #334155; --bg-footer: #172032;
+            --text-primary: #f1f5f9; --text-secondary: #cbd5e1; --text-muted: #94a3b8; --text-faint: #64748b;
+            --border: #334155; --border-strong: #475569;
+            --shadow-sm: 0 1px 3px 0 rgba(0, 0, 0, 0.4);
+            --shadow-md: 0 4px 12px -2px rgba(0, 0, 0, 0.5);
+            --shadow-lg: 0 12px 28px -6px rgba(0, 0, 0, 0.6);
+            --scrollbar-track: #1e293b; --scrollbar-thumb: #475569;
         }
 
         * { margin: 0; padding: 0; box-sizing: border-box; }
-
         html, body {
             font-family: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
-            background: var(--bg);
-            color: var(--text-primary);
-            line-height: 1.4;
-            font-size: 17px;
-            overflow-x: hidden;
-            width: 100%;
-            transition: background 0.3s ease, color 0.3s ease;
+            background: var(--bg); color: var(--text-primary);
+            line-height: 1.4; font-size: 17px; overflow-x: hidden;
         }
 
-        .sys-content {
-            padding: 20px 24px 40px;
-            max-width: 100%;
-            width: 100%;
-        }
+        .exp-content { padding: 20px 24px 40px; max-width: 100%; width: 100%; }
 
         /* TOPBAR */
         .topbar {
-            background: var(--bg-header);
-            border: 1px solid var(--border);
-            border-radius: 14px;
-            padding: 0.7rem 1.25rem;
-            display: flex;
-            align-items: center;
-            justify-content: space-between;
-            gap: 1rem;
-            flex-wrap: wrap;
-            box-shadow: var(--shadow-sm);
-            margin-bottom: 16px;
+            background: var(--bg-card); border: 1px solid var(--border);
+            border-radius: 14px; padding: 0.7rem 1.25rem;
+            display: flex; align-items: center; justify-content: space-between;
+            gap: 1rem; flex-wrap: wrap; box-shadow: var(--shadow-sm); margin-bottom: 16px;
         }
         .brand { display: flex; align-items: center; gap: 0.7rem; flex-shrink: 0; }
         .brand-logo {
             width: 38px; height: 38px; border-radius: 10px;
             background: linear-gradient(135deg, var(--primary) 0%, var(--primary-light) 100%);
-            color: white;
-            display: flex; align-items: center; justify-content: center;
-            font-size: 1rem;
-            box-shadow: 0 4px 12px rgba(248, 111, 3, 0.35);
+            color: white; display: flex; align-items: center; justify-content: center;
+            font-size: 1rem; box-shadow: 0 4px 12px rgba(248, 111, 3, 0.35);
         }
-        .brand-title { font-size: 1.15rem; font-weight: 800; color: var(--text-primary); letter-spacing: -0.02em; line-height: 1.1; }
+        .brand-title { font-size: 1.15rem; font-weight: 800; letter-spacing: -0.02em; line-height: 1.1; }
         .brand-sub { font-size: 0.78rem; color: var(--text-muted); font-weight: 500; margin-top: 2px; }
 
-        .topbar-center { display: flex; align-items: center; gap: 0.55rem; flex: 1; justify-content: center; min-width: 0; flex-wrap: wrap; }
+        .topbar-center { display: flex; align-items: center; gap: 0.55rem; flex: 1; justify-content: center; flex-wrap: wrap; }
 
         .pill {
             display: inline-flex; align-items: center; gap: 0.45rem;
-            padding: 0.45rem 0.9rem;
-            border-radius: 999px;
+            padding: 0.45rem 0.9rem; border-radius: 999px;
             font-size: 0.85rem; font-weight: 700;
-            background: var(--bg-elevated);
-            border: 1px solid var(--border);
-            color: var(--text-secondary);
-            white-space: nowrap;
-            transition: all 0.2s ease;
+            background: var(--bg-elevated); border: 1px solid var(--border);
+            color: var(--text-secondary); white-space: nowrap;
         }
-        .pill i { font-size: 0.82rem; }
         .pill.timer { background: rgba(248, 111, 3, 0.12); color: var(--primary); border-color: rgba(248, 111, 3, 0.35); }
-        .pill.timer.warning-state { background: rgba(245, 158, 11, 0.15); color: var(--warning); border-color: rgba(245, 158, 11, 0.5); animation: pulseWarn 1s ease-in-out infinite; }
-        @keyframes pulseWarn { 0%,100% { transform: scale(1); } 50% { transform: scale(1.05); } }
-        .pill.window { background: var(--bg-elevated); color: var(--text-primary); }
+        .pill.timer.warning-state { background: rgba(245, 158, 11, 0.15); color: var(--warning); border-color: rgba(245, 158, 11, 0.5); }
         .pill.pr { background: rgba(16, 185, 129, 0.14); color: var(--success); border-color: rgba(16, 185, 129, 0.4); }
         .pill.dr { background: rgba(139, 92, 246, 0.14); color: var(--isolated); border-color: rgba(139, 92, 246, 0.4); }
 
         .topbar-actions { display: flex; align-items: center; gap: 0.45rem; flex-shrink: 0; }
         .icon-btn {
             width: 38px; height: 38px; border-radius: 10px;
-            background: var(--bg-elevated);
-            border: 1px solid var(--border);
-            color: var(--text-secondary);
-            display: flex; align-items: center; justify-content: center;
+            background: var(--bg-elevated); border: 1px solid var(--border);
+            color: var(--text-secondary); display: flex; align-items: center; justify-content: center;
             cursor: pointer; transition: all 0.2s ease; font-size: 0.9rem;
         }
         .icon-btn:hover {
-            background: var(--primary); color: white;
-            border-color: var(--primary);
-            transform: translateY(-2px);
-            box-shadow: 0 4px 12px rgba(248, 111, 3, 0.35);
+            background: var(--primary); color: white; border-color: var(--primary);
+            transform: translateY(-2px); box-shadow: 0 4px 12px rgba(248, 111, 3, 0.35);
         }
 
-        /* STATS BAR */
+        /* STATS */
         .stats-bar {
-            background: var(--bg-card);
-            border: 1px solid var(--border);
-            border-radius: 14px;
-            padding: 0.7rem 1rem;
-            display: grid;
-            grid-template-columns: repeat(7, minmax(0, 1fr));
-            gap: 0.6rem;
-            margin-bottom: 16px;
-            box-shadow: var(--shadow-sm);
+            background: var(--bg-card); border: 1px solid var(--border);
+            border-radius: 14px; padding: 0.7rem 1rem;
+            display: grid; grid-template-columns: repeat(6, minmax(0, 1fr));
+            gap: 0.6rem; margin-bottom: 16px; box-shadow: var(--shadow-sm);
         }
         .stat-mini {
             display: flex; align-items: center; gap: 0.7rem;
-            padding: 0.55rem 0.8rem;
-            border-radius: 0.7rem;
-            background: var(--bg-elevated);
-            border: 1px solid var(--border);
-            border-left: 4px solid var(--primary);
-            min-width: 0;
-            transition: all 0.2s ease;
+            padding: 0.55rem 0.8rem; border-radius: 0.7rem;
+            background: var(--bg-elevated); border: 1px solid var(--border);
+            border-left: 4px solid var(--primary); min-width: 0;
         }
-        .stat-mini:hover { background: var(--bg-hover); transform: translateY(-2px); box-shadow: var(--shadow-md); }
+        .stat-mini:hover { background: var(--bg-hover); transform: translateY(-2px); }
         .stat-mini.critical { border-left-color: var(--danger); }
         .stat-mini.warning { border-left-color: var(--warning); }
         .stat-mini.healthy { border-left-color: var(--success); }
@@ -566,56 +463,37 @@
             width: 36px; height: 36px; border-radius: 9px;
             display: flex; align-items: center; justify-content: center;
             font-size: 0.9rem; color: white; flex-shrink: 0;
-            background: var(--primary);
-            box-shadow: 0 2px 8px rgba(0,0,0,0.15);
+            background: var(--primary); box-shadow: 0 2px 8px rgba(0,0,0,0.15);
         }
         .stat-mini.info .stat-mini-icon { background: var(--info); }
         .stat-mini.critical .stat-mini-icon { background: var(--danger); }
         .stat-mini.warning .stat-mini-icon { background: var(--warning); }
         .stat-mini.healthy .stat-mini-icon { background: var(--success); }
         .stat-mini.isolated .stat-mini-icon { background: var(--isolated); }
-        .stat-mini.slow { border-left-color: var(--slow); }
-        .stat-mini.slow .stat-mini-icon { background: var(--slow); }
-        .stat-mini.slow.active-alert { background: var(--slow-soft); }
-        .stat-mini-sub { font-size: 0.68rem; color: var(--slow); font-weight: 700; margin-top: 2px; white-space: nowrap; }
         .stat-mini-text { display: flex; flex-direction: column; min-width: 0; }
-        .stat-mini-value { font-size: 1.3rem; font-weight: 800; color: var(--text-primary); line-height: 1; }
-        .stat-mini-label { font-size: 0.72rem; color: var(--text-muted); font-weight: 700; text-transform: uppercase; letter-spacing: 0.04em; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; margin-top: 2px; }
+        .stat-mini-value { font-size: 1.3rem; font-weight: 800; line-height: 1; }
+        .stat-mini-label { font-size: 0.72rem; color: var(--text-muted); font-weight: 700; text-transform: uppercase; letter-spacing: 0.04em; margin-top: 2px; }
 
-        /* MAIN LAYOUT */
+        /* MAIN */
         .main-content {
-            display: grid;
-            grid-template-columns: 380px minmax(0, 1fr);
-            gap: 16px;
-            align-items: start;
-            width: 100%;
+            display: grid; grid-template-columns: 380px minmax(0, 1fr);
+            gap: 16px; align-items: start; width: 100%;
         }
-        .left-panel {
-            display: flex;
-            flex-direction: column;
-            gap: 0.85rem;
-            min-width: 0;
-        }
+        .left-panel { display: flex; flex-direction: column; gap: 0.85rem; min-width: 0; }
         .right-panel { min-width: 0; }
 
         .card {
-            background: var(--bg-card);
-            border: 1px solid var(--border);
-            border-radius: 0.85rem;
-            box-shadow: var(--shadow-sm);
-            overflow: hidden;
-            transition: background 0.3s ease, border-color 0.3s ease, box-shadow 0.3s ease;
+            background: var(--bg-card); border: 1px solid var(--border);
+            border-radius: 0.85rem; box-shadow: var(--shadow-sm); overflow: hidden;
         }
 
         /* TIME FILTER */
         .time-filter-header {
-            padding: 0.8rem 1rem;
-            display: flex; justify-content: space-between; align-items: center;
-            cursor: pointer;
-            background: var(--bg-elevated);
+            padding: 0.8rem 1rem; display: flex; justify-content: space-between; align-items: center;
+            cursor: pointer; background: var(--bg-elevated);
         }
         .time-filter-header:hover { background: var(--bg-hover); }
-        .time-filter-title { font-size: 0.95rem; font-weight: 800; color: var(--text-primary); display: flex; align-items: center; gap: 0.5rem; }
+        .time-filter-title { font-size: 0.95rem; font-weight: 800; display: flex; align-items: center; gap: 0.5rem; }
         .time-filter-title i { color: var(--primary); }
         .time-filter-toggle { color: var(--text-muted); transition: transform 0.3s ease; font-size: 0.85rem; }
         .time-filter-toggle.expanded { transform: rotate(180deg); }
@@ -625,115 +503,72 @@
         .time-filter-group { display: flex; flex-direction: column; gap: 0.35rem; }
         .time-filter-label { font-size: 0.82rem; font-weight: 700; color: var(--text-secondary); }
         .time-filter-input {
-            padding: 0.55rem 0.7rem;
-            border: 1px solid var(--border-strong);
-            border-radius: 0.5rem;
-            font-size: 0.9rem;
-            background: var(--bg-card);
-            color: var(--text-primary);
-            font-family: inherit;
-            width: 100%;
+            padding: 0.55rem 0.7rem; border: 1px solid var(--border-strong);
+            border-radius: 0.5rem; font-size: 0.9rem;
+            background: var(--bg-card); color: var(--text-primary); font-family: inherit; width: 100%;
         }
         .time-filter-input:focus { outline: none; border-color: var(--primary); box-shadow: 0 0 0 3px rgba(248, 111, 3, 0.15); }
         .time-filter-actions { display: flex; gap: 0.45rem; }
         .time-filter-actions .btn { flex: 1; justify-content: center; }
         .quick-filter-buttons { display: flex; gap: 0.35rem; margin-top: 0.7rem; flex-wrap: wrap; }
         .quick-filter-btn {
-            background: var(--bg-elevated);
-            color: var(--text-secondary);
-            border: 1px solid var(--border-strong);
-            padding: 0.45rem 0.7rem;
-            border-radius: 0.5rem;
-            font-weight: 700;
-            cursor: pointer;
-            transition: all 0.2s;
-            font-size: 0.8rem;
-            font-family: inherit;
-            flex: 1;
-            min-width: 0;
+            background: var(--bg-elevated); color: var(--text-secondary);
+            border: 1px solid var(--border-strong); padding: 0.45rem 0.7rem;
+            border-radius: 0.5rem; font-weight: 700; cursor: pointer;
+            transition: all 0.2s; font-size: 0.8rem; font-family: inherit; flex: 1; min-width: 0;
         }
         .quick-filter-btn:hover { background: var(--bg-hover); border-color: var(--primary); color: var(--primary); }
         .quick-filter-btn.active { background: var(--primary); color: white; border-color: var(--primary); }
 
         /* BUTTONS */
         .btn {
-            background: var(--bg-elevated);
-            color: var(--text-secondary);
-            border: 1px solid var(--border-strong);
-            padding: 0.55rem 1rem;
-            border-radius: 0.5rem;
-            font-weight: 700;
-            cursor: pointer;
-            transition: all 0.2s;
-            font-size: 0.87rem;
-            display: inline-flex;
-            align-items: center;
-            gap: 0.45rem;
-            font-family: inherit;
-            white-space: nowrap;
+            background: var(--bg-elevated); color: var(--text-secondary);
+            border: 1px solid var(--border-strong); padding: 0.55rem 1rem;
+            border-radius: 0.5rem; font-weight: 700; cursor: pointer;
+            transition: all 0.2s; font-size: 0.87rem;
+            display: inline-flex; align-items: center; gap: 0.45rem;
+            font-family: inherit; white-space: nowrap;
         }
         .btn:hover { background: var(--bg-hover); border-color: var(--primary); color: var(--primary); transform: translateY(-1px); }
         .btn.primary { background: var(--primary); color: white; border-color: var(--primary); }
         .btn.primary:hover { background: var(--primary-dark); color: white; }
         .btn.isolated { background: var(--isolated); color: white; border-color: var(--isolated); }
-        .btn.isolated:hover { color: white; opacity: 0.9; }
         .btn.success { background: var(--success); color: white; border-color: var(--success); }
-        .btn.success:hover { color: white; opacity: 0.9; }
-
         .controls-row { display: flex; gap: 0.45rem; flex-wrap: wrap; padding: 0.7rem; }
         .controls-row .btn { flex: 1; justify-content: center; }
 
-        /* IMPACTED / ISOLATED */
+        /* IMPACTED */
         .impacted-section { border-left: 5px solid var(--danger); }
         .impacted-section.isolated { border-left-color: var(--isolated); }
         .impacted-header {
-            padding: 0.7rem 1rem;
-            display: flex; justify-content: space-between; align-items: center;
-            gap: 0.5rem;
-            border-bottom: 1px solid var(--border);
-            background: var(--bg-elevated);
+            padding: 0.7rem 1rem; display: flex; justify-content: space-between; align-items: center;
+            gap: 0.5rem; border-bottom: 1px solid var(--border); background: var(--bg-elevated);
         }
         .impacted-title { font-size: 0.95rem; font-weight: 800; color: var(--danger); display: flex; align-items: center; gap: 0.45rem; }
         .impacted-title.isolated { color: var(--isolated); }
         .impacted-count {
-            background: var(--danger); color: white;
-            padding: 0.15rem 0.7rem;
-            border-radius: 999px;
-            font-size: 0.78rem; font-weight: 800;
+            background: var(--danger); color: white; padding: 0.15rem 0.7rem;
+            border-radius: 999px; font-size: 0.78rem; font-weight: 800;
         }
         .impacted-count.isolated { background: var(--isolated); }
-        .impacted-content {
-            padding: 0.65rem 0.85rem 0.85rem;
-            max-height: 280px;
-            overflow-y: auto;
-        }
+        .impacted-content { padding: 0.65rem 0.85rem 0.85rem; max-height: 280px; overflow-y: auto; }
         .impacted-list { display: flex; flex-direction: column; gap: 0.45rem; }
         .impacted-server-item {
-            background: var(--bg-elevated);
-            border: 1px solid var(--border);
-            border-radius: 0.55rem;
-            padding: 0.6rem 0.85rem;
+            background: var(--bg-elevated); border: 1px solid var(--border);
+            border-radius: 0.55rem; padding: 0.6rem 0.85rem;
             display: flex; align-items: center; justify-content: space-between;
-            gap: 0.55rem;
-            font-size: 0.88rem;
-            position: relative;
-            overflow: hidden;
-            transition: all 0.2s ease;
+            gap: 0.55rem; font-size: 0.88rem;
+            position: relative; overflow: hidden;
         }
         .impacted-server-item::before { content: ''; position: absolute; left: 0; top: 0; height: 100%; width: 4px; background: var(--danger); }
         .impacted-server-item.warning::before { background: var(--warning); }
         .impacted-server-item.isolated::before { background: var(--isolated); }
         .impacted-server-item:hover { background: var(--bg-hover); transform: translateX(3px); }
-        .impacted-broker { font-weight: 800; color: var(--text-primary); flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+        .impacted-broker { font-weight: 800; flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
         .impacted-ip { color: var(--text-muted); font-family: 'Courier New', monospace; flex-shrink: 0; font-weight: 700; font-size: 0.85rem; }
         .impacted-hits {
-            color: white;
-            padding: 0.2rem 0.6rem;
-            border-radius: 0.4rem;
-            font-weight: 800;
-            font-size: 0.78rem;
-            min-width: 55px;
-            text-align: center;
+            color: white; padding: 0.2rem 0.6rem; border-radius: 0.4rem;
+            font-weight: 800; font-size: 0.78rem; min-width: 55px; text-align: center;
         }
         .impacted-hits.critical { background: var(--danger); }
         .impacted-hits.warning { background: var(--warning); }
@@ -741,22 +576,14 @@
 
         /* BROKER CARDS */
         .broker-cards-container {
-            display: grid;
-            grid-template-columns: repeat(auto-fill, minmax(360px, 1fr));
-            gap: 0.9rem;
-            width: 100%;
+            display: grid; grid-template-columns: repeat(auto-fill, minmax(360px, 1fr));
+            gap: 0.9rem; width: 100%;
         }
         .broker-card {
-            background: var(--bg-card);
-            border: 1px solid var(--border);
-            border-radius: 0.85rem;
-            box-shadow: var(--shadow-sm);
-            transition: all 0.25s ease;
-            display: flex;
-            flex-direction: column;
-            position: relative;
-            overflow: hidden;
-            min-width: 0;
+            background: var(--bg-card); border: 1px solid var(--border);
+            border-radius: 0.85rem; box-shadow: var(--shadow-sm);
+            transition: all 0.25s ease; display: flex; flex-direction: column;
+            position: relative; overflow: hidden; min-width: 0;
         }
         .broker-card::before { content: ''; position: absolute; top: 0; left: 0; width: 100%; height: 4px; }
         .broker-card.critical::before { background: var(--danger); }
@@ -766,95 +593,64 @@
         .broker-card:hover { transform: translateY(-3px); box-shadow: var(--shadow-lg); }
 
         .broker-header {
-            padding: 0.9rem 1.1rem;
-            border-bottom: 1px solid var(--border);
-            display: flex; justify-content: space-between; align-items: flex-start;
-            gap: 0.7rem;
+            padding: 0.9rem 1.1rem; border-bottom: 1px solid var(--border);
+            display: flex; justify-content: space-between; align-items: flex-start; gap: 0.7rem;
         }
         .broker-info { flex: 1; min-width: 0; }
         .broker-name {
-            font-size: 1.15rem; font-weight: 800; color: var(--text-primary);
-            margin-bottom: 0.25rem;
+            font-size: 1.15rem; font-weight: 800; margin-bottom: 0.25rem;
             display: flex; align-items: center; gap: 0.5rem;
-            word-break: break-word;
-            line-height: 1.2;
+            word-break: break-word; line-height: 1.2;
         }
         .broker-port { color: var(--text-muted); font-size: 0.85rem; font-weight: 700; }
         .broker-port i { margin-right: 0.3rem; color: var(--text-faint); }
         .broker-status { display: flex; flex-direction: column; align-items: flex-end; gap: 0.3rem; flex-shrink: 0; }
         .status-badge {
-            padding: 0.3rem 0.75rem;
-            border-radius: 999px;
-            font-size: 0.72rem; font-weight: 800;
-            text-transform: uppercase;
-            letter-spacing: 0.04em;
-            white-space: nowrap;
-            color: white;
+            padding: 0.3rem 0.75rem; border-radius: 999px;
+            font-size: 0.72rem; font-weight: 800; text-transform: uppercase;
+            letter-spacing: 0.04em; white-space: nowrap; color: white;
         }
         .status-badge.healthy { background: var(--success); }
         .status-badge.warning { background: var(--warning); }
         .status-badge.critical { background: var(--danger); }
         .status-badge.isolated { background: var(--isolated); }
-        .total-hits { color: var(--text-primary); font-size: 1.2rem; font-weight: 800; white-space: nowrap; line-height: 1; }
-        .total-hits-label { font-size: 0.68rem; color: var(--text-muted); font-weight: 700; text-transform: uppercase; letter-spacing: 0.06em; }
+        .total-hits { font-size: 1.2rem; font-weight: 800; white-space: nowrap; line-height: 1; }
+        .total-hits-label { font-size: 0.68rem; color: var(--text-muted); font-weight: 700; text-transform: uppercase; }
 
         .broker-body { padding: 0.9rem 1.1rem; flex: 1; display: flex; flex-direction: column; gap: 0.9rem; }
         .server-stats {
-            display: grid;
-            grid-template-columns: repeat(6, minmax(0, 1fr));
-            gap: 0.4rem;
-            padding-bottom: 0.85rem;
-            border-bottom: 1px solid var(--border);
+            display: grid; grid-template-columns: repeat(5, minmax(0, 1fr));
+            gap: 0.4rem; padding-bottom: 0.85rem; border-bottom: 1px solid var(--border);
         }
         .server-stat {
-            text-align: center;
-            padding: 0.5rem 0.25rem;
-            border-radius: 0.5rem;
-            background: var(--bg-elevated);
-            min-width: 0;
+            text-align: center; padding: 0.5rem 0.25rem;
+            border-radius: 0.5rem; background: var(--bg-elevated); min-width: 0;
         }
-        .server-stat-value { font-size: 1.15rem; font-weight: 800; color: var(--text-primary); line-height: 1; margin-bottom: 0.25rem; }
-        .server-stat-label { font-size: 0.68rem; color: var(--text-muted); font-weight: 700; text-transform: uppercase; letter-spacing: 0.03em; }
+        .server-stat-value { font-size: 1.15rem; font-weight: 800; line-height: 1; margin-bottom: 0.25rem; }
+        .server-stat-label { font-size: 0.68rem; color: var(--text-muted); font-weight: 700; text-transform: uppercase; }
 
         .server-list {
-            display: grid;
-            grid-template-columns: repeat(auto-fill, minmax(150px, 1fr));
-            gap: 0.45rem;
+            display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 0.45rem;
         }
         .server-item {
             display: flex; justify-content: space-between; align-items: center;
-            padding: 0.55rem 0.7rem;
-            background: var(--bg-elevated);
-            border-radius: 0.5rem;
-            transition: all 0.2s;
-            font-size: 0.85rem;
-            border-left: 3px solid var(--border-strong);
-            position: relative;
-            min-width: 0;
+            padding: 0.55rem 0.7rem; background: var(--bg-elevated);
+            border-radius: 0.5rem; font-size: 0.85rem;
+            border-left: 3px solid var(--border-strong); min-width: 0;
         }
         .server-item:hover { background: var(--bg-hover); transform: translateX(2px); }
         .server-ip {
-            font-weight: 800;
-            color: var(--text-secondary);
+            font-weight: 800; color: var(--text-secondary);
             font-family: 'Courier New', monospace;
             display: flex; align-items: center; gap: 0.45rem;
-            font-size: 0.85rem;
-            min-width: 0;
-            overflow: hidden;
-            text-overflow: ellipsis;
-            white-space: nowrap;
+            font-size: 0.85rem; min-width: 0;
+            overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
         }
         .server-hits {
-            font-weight: 800;
-            padding: 0.25rem 0.55rem;
-            border-radius: 0.4rem;
-            background: var(--bg-card);
-            border: 1px solid var(--border);
-            min-width: 3rem;
-            text-align: center;
-            font-size: 0.8rem;
-            flex-shrink: 0;
-            color: var(--text-secondary);
+            font-weight: 800; padding: 0.25rem 0.55rem;
+            border-radius: 0.4rem; background: var(--bg-card);
+            border: 1px solid var(--border); min-width: 3rem;
+            text-align: center; font-size: 0.8rem; flex-shrink: 0;
         }
         .server-hits.healthy { color: var(--success); border-color: var(--success); background: rgba(16, 185, 129, 0.12); }
         .server-hits.warning { color: var(--warning); border-color: var(--warning); background: rgba(245, 158, 11, 0.12); }
@@ -862,13 +658,10 @@
         .server-hits.isolated { color: var(--isolated); border-color: var(--isolated); background: rgba(139, 92, 246, 0.12); }
 
         .broker-footer {
-            padding: 0.55rem 1.1rem;
-            background: var(--bg-footer);
+            padding: 0.55rem 1.1rem; background: var(--bg-footer);
             border-top: 1px solid var(--border);
             display: flex; justify-content: space-between; align-items: center;
-            font-size: 0.78rem;
-            color: var(--text-muted);
-            font-weight: 600;
+            font-size: 0.78rem; color: var(--text-muted); font-weight: 600;
         }
 
         .status-indicator { display: inline-block; width: 11px; height: 11px; border-radius: 50%; flex-shrink: 0; }
@@ -882,163 +675,56 @@
             content: attr(data-full-ip);
             position: absolute; bottom: 100%; left: 50%;
             transform: translateX(-50%);
-            padding: 0.4rem 0.8rem;
-            background: var(--text-primary);
-            color: var(--bg-card);
-            border-radius: 0.4rem;
-            font-size: 0.78rem;
-            white-space: nowrap;
-            z-index: 1000;
-            pointer-events: none;
-            margin-bottom: 0.4rem;
-            box-shadow: var(--shadow-md);
-            font-weight: 700;
+            padding: 0.4rem 0.8rem; background: var(--text-primary);
+            color: var(--bg-card); border-radius: 0.4rem;
+            font-size: 0.78rem; white-space: nowrap; z-index: 1000;
+            pointer-events: none; margin-bottom: 0.4rem; font-weight: 700;
         }
 
         .no-impacted {
             display: flex; flex-direction: column;
             align-items: center; justify-content: center;
-            text-align: center;
-            color: var(--text-muted);
-            padding: 1.5rem 1rem;
-            min-height: 120px;
-            font-size: 0.9rem;
+            text-align: center; color: var(--text-muted);
+            padding: 1.5rem 1rem; min-height: 120px;
         }
         .no-impacted i { font-size: 1.75rem; margin-bottom: 0.5rem; display: block; }
-        .no-impacted p { margin-bottom: 0.2rem; font-weight: 700; color: var(--text-secondary); font-size: 0.95rem; }
-        .no-impacted small { color: var(--text-faint); font-size: 0.78rem; font-weight: 500; }
-
-        /* ===== SLOW REQUESTS (> threshold sec) ===== */
-        .impacted-section.slow { border-left-color: var(--slow); }
-        .impacted-title.slow { color: var(--slow); }
-        .impacted-count.slow { background: var(--slow); }
-        .impacted-server-item.slow::before { background: var(--slow); }
-        .impacted-hits.slow { background: var(--slow); }
-        .slow-note {
-            font-size: 0.75rem; color: var(--text-muted); font-weight: 600;
-            padding: 0.5rem 1rem; border-bottom: 1px dashed var(--border);
-            background: var(--bg-card);
-        }
-        .slow-note b { color: var(--slow); }
-        .slow-bar-track { height: 5px; border-radius: 3px; background: var(--border); margin-top: 0.35rem; overflow: hidden; }
-        .slow-bar-fill { height: 100%; background: var(--slow); border-radius: 3px; }
-        .slow-row { display: flex; flex-direction: column; flex: 1; min-width: 0; }
-        .slow-row-top { display: flex; align-items: center; justify-content: space-between; gap: 0.5rem; }
-
-        .slow-chip {
-            display: inline-flex; align-items: center; gap: 0.3rem;
-            padding: 0.25rem 0.6rem;
-            border-radius: 999px;
-            font-size: 0.7rem; font-weight: 800;
-            background: var(--slow-soft); color: var(--slow);
-            border: 1px solid var(--slow);
-            white-space: nowrap;
-        }
-        .broker-card.has-slow { box-shadow: 0 0 0 2px var(--slow-soft), var(--shadow-sm); }
-        .broker-card.has-slow .broker-footer { color: var(--slow); }
-
-        .server-item.slow {
-            border-left-color: var(--slow);
-            background: var(--slow-soft);
-            padding-top: 0.9rem;
-        }
-        .server-slow-tag {
-            position: absolute; top: -1px; right: 6px;
-            font-size: 0.62rem; font-weight: 800;
-            color: #fff; background: var(--slow);
-            padding: 0.05rem 0.4rem;
-            border-radius: 0 0 0.35rem 0.35rem;
-            letter-spacing: 0.02em;
-        }
-        body:not(.no-blink) .server-item.slow .server-slow-tag { animation: slowPulse 1.6s ease-in-out infinite; }
-        @keyframes slowPulse { 0%,100% { opacity: 1; } 50% { opacity: 0.55; } }
-
-        .btn.slow { background: var(--slow); color: white; border-color: var(--slow); }
-        .btn.slow:hover { color: white; opacity: 0.9; }
-
-        .legend-row {
-            display: flex; flex-wrap: wrap; gap: 0.5rem 0.9rem;
-            padding: 0.6rem 0.9rem;
-            font-size: 0.75rem; font-weight: 700; color: var(--text-muted);
-            border-top: 1px solid var(--border);
-        }
-        .legend-row span { display: inline-flex; align-items: center; gap: 0.35rem; }
-        .legend-dot { width: 10px; height: 10px; border-radius: 3px; display: inline-block; }
+        .no-impacted p { margin-bottom: 0.2rem; font-weight: 700; color: var(--text-secondary); }
+        .no-impacted small { color: var(--text-faint); font-size: 0.78rem; }
 
         .impacted-content::-webkit-scrollbar { width: 8px; }
         .impacted-content::-webkit-scrollbar-track { background: var(--scrollbar-track); border-radius: 4px; }
         .impacted-content::-webkit-scrollbar-thumb { background: var(--scrollbar-thumb); border-radius: 4px; }
 
-        @media (max-width: 1400px) {
-            .stats-bar { grid-template-columns: repeat(4, minmax(0, 1fr)); }
-        }
         @media (max-width: 1200px) {
             .stats-bar { grid-template-columns: repeat(3, minmax(0, 1fr)); }
             .main-content { grid-template-columns: 340px minmax(0, 1fr); }
-            .broker-cards-container { grid-template-columns: repeat(auto-fill, minmax(320px, 1fr)); }
         }
         @media (max-width: 1024px) {
             .main-content { grid-template-columns: 1fr; }
         }
         @media (max-width: 768px) {
             body { font-size: 16px; }
-            .sys-content { padding: 16px 14px 32px; }
+            .exp-content { padding: 16px 14px 32px; }
             .stats-bar { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-            .stat-mini-value { font-size: 1.15rem; }
-            .broker-cards-container { grid-template-columns: 1fr; gap: 0.8rem; }
-            .server-list { grid-template-columns: repeat(auto-fill, minmax(140px, 1fr)); }
+            .broker-cards-container { grid-template-columns: 1fr; }
             .topbar-center { display: none; }
             .brand-sub { display: none; }
         }
-        @media (max-width: 480px) {
-            .controls-row { flex-direction: column; }
-            .controls-row .btn { width: 100%; }
-            .quick-filter-buttons { flex-direction: column; }
-            .quick-filter-btn { width: 100%; }
-        }
     </style>
-    <script type="text/javascript" src="<%=request.getContextPath()%>/js/xlsx.full.min.js"></script>
 </head>
 <body>
 
 <jsp:include page="./roleHeader.jsp" />
 
-<%
-    // ✅ CORRECT jsBrokerMap — no syntax error
-    StringBuilder jsBrokerMap = new StringBuilder();
-    if (criticalServersByBroker != null && !criticalServersByBroker.isEmpty()) {
-        int brokerIndex = 0;
-        for (Map.Entry<String, List<String>> entry : criticalServersByBroker.entrySet()) {
-            if (brokerIndex > 0) jsBrokerMap.append(",");
-            String broker = entry.getKey()
-                .replace("\\", "\\\\")
-                .replace("'", "\\'")
-                .replace("\"", "&quot;");
-            jsBrokerMap.append("\"").append(broker).append("\":[");
-            List<String> ips = entry.getValue();
-            for (int i = 0; i < ips.size(); i++) {
-                if (i > 0) jsBrokerMap.append(",");
-                String ip = ips.get(i)
-                    .replace("\\", "\\\\")
-                    .replace("'", "\\'")
-                    .replace("\"", "&quot;");
-                jsBrokerMap.append("\"").append(ip).append("\"");
-            }
-            jsBrokerMap.append("]");
-            brokerIndex++;
-        }
-    }
-%>
-
 <div class="new-wrapper">
-<div class="sys-content">
+<div class="exp-content">
 
-<!-- PAGE TOPBAR -->
+<!-- TOPBAR -->
 <div class="topbar">
     <div class="brand">
         <div class="brand-logo"><i class="fas fa-server"></i></div>
         <div>
-            <div class="brand-title">SYS Broker Monitor</div>
+            <div class="brand-title">EXP Broker Monitor</div>
             <div class="brand-sub">Rolling 60-min window - updated every 10 min</div>
         </div>
     </div>
@@ -1056,12 +742,6 @@
     <div class="topbar-actions">
         <button class="icon-btn" onclick="toggleBlinking()" id="blinkToggleBtn" title="Toggle blinking">
             <i class="fas fa-eye" id="blinkIcon"></i>
-        </button>
-        <button class="icon-btn" onclick="testVoice()" title="Test voice">
-            <i class="fas fa-play"></i>
-        </button>
-        <button class="icon-btn" onclick="toggleMute()" id="muteBtn" title="Mute/Unmute">
-            <i class="fas fa-volume-up" id="muteIcon"></i>
         </button>
     </div>
 </div>
@@ -1110,22 +790,12 @@
             <span class="stat-mini-label">Healthy</span>
         </div>
     </div>
-    <div class="stat-mini slow <%= slowServersCount > 0 ? "active-alert" : "" %>"
-         title="Servers having at least one request slower than <%=slowThresholdSec%> sec (Orch to Backend)">
-        <div class="stat-mini-icon"><i class="fas fa-hourglass-half"></i></div>
-        <div class="stat-mini-text">
-            <span class="stat-mini-value"><%= slowDataAvailable ? String.valueOf(slowServersCount) : "-" %></span>
-            <span class="stat-mini-label">Slow &gt;<%=slowThresholdSec%>s</span>
-            <% if (slowDataAvailable && slowServersCount > 0) { %>
-            <span class="stat-mini-sub"><%=String.format("%,d", totalSlowRequests)%> req / <%=slowBrokersCount%> brokers</span>
-            <% } %>
-        </div>
-    </div>
 </div>
 
-<!-- MAIN CONTENT -->
+<!-- MAIN -->
 <div class="main-content">
     <div class="left-panel">
+        <!-- Time Filter -->
         <div class="card">
             <div class="time-filter-header" onclick="toggleTimeFilter()">
                 <div class="time-filter-title"><i class="fas fa-filter"></i> Time Filter</div>
@@ -1148,7 +818,7 @@
                 </form>
                 <div class="quick-filter-buttons">
                     <button type="button" class="quick-filter-btn" onclick="setQuickFilter(10)">10m</button>
-                    <button type="button" class="quick-filter-btn" onclick="setQuickFilter(15)">15m</button>
+                    <button type="button" class="quick-filter-btn" onclick="setQuickFilter(20)">20m</button>
                     <button type="button" class="quick-filter-btn" onclick="setQuickFilter(30)">30m</button>
                     <button type="button" class="quick-filter-btn" onclick="setQuickFilter(60)">1h</button>
                     <button type="button" class="quick-filter-btn" onclick="setQuickFilter(120)">2h</button>
@@ -1157,70 +827,16 @@
             </div>
         </div>
 
+        <!-- Controls -->
         <div class="card">
             <div class="controls-row">
-                <button class="btn primary" onclick="openNewPage()"><i class="fas fa-exchange-alt"></i> EXP</button>
+                <button class="btn primary" onclick="openNewPage()"><i class="fas fa-exchange-alt"></i> SYS</button>
                 <button class="btn isolated" onclick="showIsolatedOnly()"><i class="fas fa-shield-alt"></i> ISO Only</button>
-                <button class="btn slow" onclick="showSlowOnly()"><i class="fas fa-hourglass-half"></i> Slow Only</button>
                 <button class="btn success" onclick="showAllBrokers()" id="showAllBtn" style="display: none;"><i class="fas fa-globe"></i> All</button>
             </div>
-            <div class="legend-row">
-                <span><i class="legend-dot" style="background: var(--success);"></i> Healthy</span>
-                <span><i class="legend-dot" style="background: var(--warning);"></i> Low hits</span>
-                <span><i class="legend-dot" style="background: var(--danger);"></i> 0 hits</span>
-                <span><i class="legend-dot" style="background: var(--isolated);"></i> Isolated</span>
-                <span><i class="legend-dot" style="background: var(--slow);"></i> Request &gt; <%=slowThresholdSec%>s</span>
-            </div>
         </div>
 
-        <!-- SLOW SERVERS (requests > threshold sec) -->
-        <div class="card impacted-section slow">
-            <div class="impacted-header">
-                <div class="impacted-title slow"><i class="fas fa-hourglass-half"></i> Slow Servers &gt; <%=slowThresholdSec%>s
-                    <span class="impacted-count slow"><%= slowDataAvailable ? String.valueOf(slowServersCount) : "-" %></span>
-                </div>
-            </div>
-            <div class="slow-note">
-                Count = requests where <b>Orch &rarr; Backend</b> took more than <b><%=slowThresholdSec%> sec</b> in this window.
-            </div>
-            <div class="impacted-content">
-                <% if (!slowDataAvailable) { %>
-                <div class="no-impacted">
-                    <i class="fas fa-database" style="color: var(--text-faint);"></i>
-                    <p>Slow data not available</p>
-                    <small>ABOVE_5S_COUNT / SLOW_THRESHOLD columns missing</small>
-                </div>
-                <% } else if (slowServersCount > 0) {
-                       int maxSlow = 1;
-                       for (Map<String, String> s : slowServersList) maxSlow = Math.max(maxSlow, Integer.parseInt(s.get("slow")));
-                %>
-                <div class="impacted-list">
-                    <% for (Map<String, String> server : slowServersList) {
-                           int slowVal = Integer.parseInt(server.get("slow"));
-                           int pct = Math.max(4, (int) Math.round(slowVal * 100.0 / maxSlow));
-                    %>
-                    <div class="impacted-server-item slow" data-full-ip="<%=server.get("ip")%>">
-                        <div class="slow-row">
-                            <div class="slow-row-top">
-                                <span class="impacted-broker"><%=server.get("broker")%></span>
-                                <span class="impacted-ip"><%=server.get("displayIP")%></span>
-                                <span class="impacted-hits slow" title="<%=slowVal%> requests took more than <%=slowThresholdSec%> sec"><%=String.format("%,d", slowVal)%></span>
-                            </div>
-                            <div class="slow-bar-track"><div class="slow-bar-fill" style="width: <%=pct%>%;"></div></div>
-                        </div>
-                    </div>
-                    <% } %>
-                </div>
-                <% } else { %>
-                <div class="no-impacted">
-                    <i class="fas fa-bolt" style="color: var(--success);"></i>
-                    <p>No Slow Requests</p>
-                    <small>Every request was under <%=slowThresholdSec%> sec</small>
-                </div>
-                <% } %>
-            </div>
-        </div>
-
+        <!-- Impacted -->
         <div class="card impacted-section">
             <div class="impacted-header">
                 <div class="impacted-title"><i class="fas fa-exclamation-triangle"></i> Impacted Servers <span class="impacted-count"><%=impactedServers%></span></div>
@@ -1246,6 +862,7 @@
             </div>
         </div>
 
+        <!-- Isolated -->
         <div class="card impacted-section isolated">
             <div class="impacted-header">
                 <div class="impacted-title isolated"><i class="fas fa-shield-alt"></i> Isolated Servers <span class="impacted-count isolated"><%=isolatedServers%></span></div>
@@ -1279,9 +896,8 @@
             %>
                 <div class="card" style="grid-column: 1 / -1; text-align: center; padding: 3rem 1.5rem;">
                     <i class="fas fa-database" style="font-size: 3rem; color: var(--text-faint); margin-bottom: 0.9rem;"></i>
-                    <h3 style="color: var(--text-secondary); margin-bottom: 0.5rem; font-size: 1.15rem;">No Brokers Found</h3>
+                    <h3 style="color: var(--text-secondary); margin-bottom: 0.5rem;">No Brokers Found</h3>
                     <p style="color: var(--text-muted); font-size: 0.9rem;">No data available for selected range.</p>
-                    <button class="btn primary" onclick="location.reload()" style="margin-top: 1rem;"><i class="fas fa-rotate-right"></i> Refresh</button>
                 </div>
             <%
                 } else {
@@ -1296,10 +912,8 @@
                         int isolatedCount = (Integer) brokerData.get("isolatedCount");
                         int serverCount = (Integer) brokerData.get("serverCount");
                         int healthyCount = (Integer) brokerData.get("healthyCount");
-                        int brokerSlowServers = (Integer) brokerData.getOrDefault("slowServers", 0);
-                        int brokerSlowRequests = (Integer) brokerData.getOrDefault("slowRequests", 0);
             %>
-                <div class="broker-card <%= brokerStatus %> <%= brokerSlowServers > 0 ? "has-slow" : "" %>" data-status="<%= brokerStatus %>" data-broker="<%= broker %>" data-slow="<%= brokerSlowServers %>">
+                <div class="broker-card <%= brokerStatus %>" data-status="<%= brokerStatus %>" data-broker="<%= broker %>">
                     <div class="broker-header">
                         <div class="broker-info">
                             <div class="broker-name"><span class="status-indicator <%= brokerStatus %>"></span><%= broker != null ? broker : "Unknown" %></div>
@@ -1309,11 +923,6 @@
                             <div class="status-badge <%= brokerStatus %>"><%= brokerStatus.equals("healthy") ? "Healthy" : brokerStatus.equals("warning") ? "Warning" : brokerStatus.equals("critical") ? "Critical" : "Isolated" %></div>
                             <div class="total-hits"><%= String.format("%,d", totalHits) %></div>
                             <div class="total-hits-label">Total Hits</div>
-                            <% if (brokerSlowServers > 0) { %>
-                            <span class="slow-chip" title="<%=brokerSlowRequests%> requests slower than <%=slowThresholdSec%> sec on <%=brokerSlowServers%> server(s)">
-                                <i class="fas fa-hourglass-half"></i> <%=String.format("%,d", brokerSlowRequests)%> &gt;<%=slowThresholdSec%>s
-                            </span>
-                            <% } %>
                         </div>
                     </div>
                     <div class="broker-body">
@@ -1323,7 +932,6 @@
                             <div class="server-stat"><div class="server-stat-value" style="color: var(--warning);"><%= warningCount %></div><div class="server-stat-label">Warn</div></div>
                             <div class="server-stat"><div class="server-stat-value" style="color: var(--danger);"><%= criticalCount %></div><div class="server-stat-label">Crit</div></div>
                             <div class="server-stat"><div class="server-stat-value" style="color: var(--isolated);"><%= isolatedCount %></div><div class="server-stat-label">ISO</div></div>
-                            <div class="server-stat" title="Servers with requests slower than <%=slowThresholdSec%> sec"><div class="server-stat-value" style="color: var(--slow);"><%= brokerSlowServers %></div><div class="server-stat-label">Slow</div></div>
                         </div>
                         <div class="server-list">
                             <%
@@ -1332,12 +940,8 @@
                                     String displayIP = server.get("displayIP");
                                     String hits = server.get("hits");
                                     String status = server.get("status");
-                                    int serverSlow = 0;
-                                    try { serverSlow = Integer.parseInt(server.get("slow")); } catch (Exception ex) { serverSlow = 0; }
-                                    String tip = ip + (serverSlow > 0 ? " | " + serverSlow + " requests > " + slowThresholdSec + "s" : "");
                             %>
-                                <div class="server-item <%= serverSlow > 0 ? "slow" : "" %>" data-full-ip="<%= tip %>">
-                                    <% if (serverSlow > 0) { %><span class="server-slow-tag"><i class="fas fa-hourglass-half"></i> <%= serverSlow %></span><% } %>
+                                <div class="server-item" data-full-ip="<%= ip %>">
                                     <span class="server-ip"><span class="status-indicator <%= status %>"></span><%= displayIP %></span>
                                     <span class="server-hits <%= status %>">
                                         <% if (status.equals("isolated")) { %>ISO<% } else { %><%= String.format("%,d", Integer.parseInt(hits)) %><% } %>
@@ -1350,9 +954,6 @@
                     </div>
                     <div class="broker-footer">
                         <span><i class="far fa-clock"></i> <%=runTimeDisplay%></span>
-                        <% if (brokerSlowServers > 0) { %>
-                        <span><i class="fas fa-hourglass-half"></i> <%=brokerSlowServers%>/<%=serverCount%> servers slow</span>
-                        <% } %>
                     </div>
                 </div>
             <%
@@ -1367,347 +968,183 @@
 </div>
 
 <script>
-    /* ============================================================
-       ✅ VOICE ALERT SYSTEM
-       ============================================================ */
-    let speechSynthesis = window.speechSynthesis;
-    let isVoiceEnabled = true;
-    let isMuted = false;
-    let voices = [];
-    let voicePlayCount = 0;
-    const MAX_VOICE_PLAYS = 3;
+/* ============ BACK BUTTON BLOCK ============ */
+(function(){
+    window.history.pushState({ page: 'exp' }, '', window.location.href);
+    window.addEventListener('popstate', function(e){
+        if(window.__logoutInProgress === true) return;
+        window.history.pushState({ page: 'exp' }, '', window.location.href);
+    });
+})();
 
-    const criticalServersByBroker = { <%= jsBrokerMap.toString() %> };
-
-    function cleanForPronunciation(text) {
-        if (!text) return '';
-        let cleaned = text.replace(/SYS/gi, 'S Y S');
-        cleaned = cleaned.replace(/_/g, ' ');
-        cleaned = cleaned.replace(/\./g, ' dot ');
-        return cleaned;
-    }
-
-    function buildSequentialMessage() {
-        const brokerKeys = Object.keys(criticalServersByBroker);
-        if (brokerKeys.length === 0) return '';
-        let messageParts = [];
-        for (let i = 0; i < brokerKeys.length; i++) {
-            let broker = brokerKeys[i];
-            let servers = criticalServersByBroker[broker];
-            if (!servers || servers.length === 0) continue;
-            let cleanBroker = cleanForPronunciation(broker);
-            if (servers.length === 1) {
-                messageParts.push(cleanBroker + ' server ' + cleanForPronunciation(servers[0]));
-            } else {
-                let serverList = servers.map(s => cleanForPronunciation(s)).join(', ');
-                messageParts.push(cleanBroker + ' servers ' + serverList);
-            }
-        }
-        if (messageParts.length === 0) return '';
-        if (messageParts.length === 1) return 'Alert! ' + messageParts[0];
-        return 'Alert! ' + messageParts.join(', then ');
-    }
-
-    function getTotalCriticalCount() {
-        let count = 0;
-        for (let broker in criticalServersByBroker) {
-            if (criticalServersByBroker[broker]) count += criticalServersByBroker[broker].length;
-        }
-        return count;
-    }
-
-    function loadVoices() { try { voices = speechSynthesis.getVoices(); } catch(e) {} }
-    if (speechSynthesis) {
-        loadVoices();
-        if (speechSynthesis.onvoiceschanged !== undefined) speechSynthesis.onvoiceschanged = loadVoices;
-    }
-
-    function getBestVoice() {
-        if (voices.length === 0) return null;
-        const preferred = ['Google UK English Female','Google US English','Microsoft David','Microsoft Zira','Samantha','Alex'];
-        for (let p of preferred) {
-            let voice = voices.find(v => v.name.includes(p));
-            if (voice) return voice;
-        }
-        return voices.find(v => v.lang && v.lang.startsWith('en'));
-    }
-
-    function updateVoiceUI() {
-        const muteIcon = document.getElementById('muteIcon');
-        const muteBtn = document.getElementById('muteBtn');
-        if (!muteIcon || !muteBtn) return;
-        if (isMuted) {
-            muteIcon.className = 'fas fa-volume-mute';
-            muteBtn.style.color = 'var(--danger)';
+/* ✅ Logout handler — capture phase */
+document.addEventListener('click', function(e){
+    var target = e.target.closest('.sb-logout, a[href*="login.action"], .sb-home-btn, a[href*="userhomescreen.action"]');
+    if(target){
+        e.preventDefault();
+        e.stopPropagation();
+        window.__logoutInProgress = true;
+        try{
+            sessionStorage.clear();
+            localStorage.removeItem('eis-sidebar-closed');
+        }catch(err){}
+        var isLogout = target.classList.contains('sb-logout') || (target.href && target.href.indexOf('login.action') !== -1);
+        if(isLogout){
+            window.location.replace('<%=request.getContextPath()%>/login.action?logout=true');
         } else {
-            muteIcon.className = 'fas fa-volume-up';
-            muteBtn.style.color = getTotalCriticalCount() > 0 ? 'var(--danger)' : '';
+            window.location.href = '<%=request.getContextPath()%>/userhomescreen.action';
         }
     }
+}, true);
 
-    function speakMessage(message, callback) {
-        if (!isVoiceEnabled || isMuted || !speechSynthesis || !message) {
-            if (callback) callback();
-            return false;
-        }
-        try { speechSynthesis.cancel(); } catch(e) {}
-        try {
-            const utterance = new SpeechSynthesisUtterance(message);
-            utterance.rate = 0.85;
-            utterance.pitch = 1.1;
-            utterance.volume = 1;
-            utterance.lang = 'en-US';
-            const bestVoice = getBestVoice();
-            if (bestVoice) utterance.voice = bestVoice;
-            utterance.onerror = function() { if(callback) callback(); };
-            utterance.onend = function() { if(callback) callback(); };
-            setTimeout(() => { try { speechSynthesis.speak(utterance); } catch(e) { if(callback) callback(); } }, 50);
-            return true;
-        } catch(e) {
-            if(callback) callback();
-            return false;
-        }
-    }
-
-    function playVoiceAlert() {
-        if (voicePlayCount >= MAX_VOICE_PLAYS) return;
-        if (getTotalCriticalCount() === 0) return;
-        if (!isVoiceEnabled || isMuted) return;
-        const message = buildSequentialMessage();
-        if (!message) return;
-        voicePlayCount++;
-        speakMessage(message, function() { updateVoiceUI(); });
-    }
-
-    function toggleMute() {
-        isMuted = !isMuted;
-        try {
-            localStorage.setItem('voiceMuted', isMuted);
-        } catch(e) {}
-        if (isMuted) try { speechSynthesis.cancel(); } catch(e) {}
-        updateVoiceUI();
-    }
-
-    function loadVoicePreferences() {
-        try {
-            const muted = localStorage.getItem('voiceMuted');
-            if (muted !== null) isMuted = muted === 'true';
-        } catch(e) {}
-    }
-
-    function testVoice() {
-        if (isMuted) { alert('Please unmute first'); return; }
-        speakMessage('Voice alert system is working correctly. This is a test message.',
-            function() { alert('Voice test completed!'); });
-    }
-
-    /* ============================================================
-       ✅ TIMER — modern reload (no location.reload(true))
-       ============================================================ */
-    function countdown(elementName, minutes, seconds) {
-        var element = document.getElementById(elementName);
-        if (!element) return;
-        var endTime = (+new Date) + 1000 * (60 * minutes + seconds) + 500;
-        function twoDigits(n) { return (n <= 9 ? "0" + n : n); }
-        function updateTimer() {
-            var msLeft = endTime - (+new Date);
-            if (msLeft < 1000) {
-                element.innerHTML = "...";
-                var timerEl = document.getElementById('refreshTimer');
-                if (timerEl) timerEl.classList.add('warning-state');
-                setTimeout(function() {
-                    // ✅ Modern reload — params preserve
-                    window.location.reload();
-                }, 1000);
-            } else {
-                var time = new Date(msLeft);
-                var hours = time.getUTCHours();
-                var mins = time.getUTCMinutes();
-                element.innerHTML = (hours ? hours + ':' + twoDigits(mins) : mins) + ':' + twoDigits(time.getUTCSeconds());
-                var timerEl = document.getElementById('refreshTimer');
-                if (timerEl) {
-                    if (msLeft < 60000) timerEl.classList.add('warning-state');
-                    else timerEl.classList.remove('warning-state');
-                }
-                setTimeout(updateTimer, time.getUTCMilliseconds() + 500);
-            }
-        }
-        updateTimer();
-    }
-
-    /* ============================================================
-       ✅ UI HELPERS
-       ============================================================ */
-    function toggleTimeFilter() {
-        var content = document.getElementById('timeFilterContent');
-        var toggle = document.querySelector('.time-filter-toggle');
-        if (content) content.classList.toggle('expanded');
-        if (toggle) toggle.classList.toggle('expanded');
-    }
-
-    function resetTimeFilter() {
-        document.getElementById('fromDateTime').value = '';
-        document.getElementById('toDateTime').value = '';
-        document.getElementById('timeFilterForm').submit();
-    }
-
-    function setQuickFilter(minutes) {
-        var now = new Date();
-        var start = new Date(now.getTime() - minutes * 60000);
-        document.getElementById('fromDateTime').value = formatDateForInput(start);
-        document.getElementById('toDateTime').value = formatDateForInput(now);
-        document.querySelectorAll('.quick-filter-btn').forEach(b => b.classList.remove('active'));
-        if (window.event && window.event.target) window.event.target.classList.add('active');
-        document.getElementById('timeFilterForm').submit();
-    }
-
-    function formatDateForInput(date) {
-        var y = date.getFullYear();
-        var m = String(date.getMonth()+1).padStart(2,'0');
-        var d = String(date.getDate()).padStart(2,'0');
-        var h = String(date.getHours()).padStart(2,'0');
-        var min = String(date.getMinutes()).padStart(2,'0');
-        return y + '-' + m + '-' + d + 'T' + h + ':' + min;
-    }
-
-    function toggleBlinking() {
-        var body = document.body;
-        var icon = document.getElementById('blinkIcon');
-        if (body.classList.contains('no-blink')) {
-            body.classList.remove('no-blink');
-            if (icon) icon.className = 'fas fa-eye';
-            try { localStorage.setItem('blinkingEnabled', 'true'); } catch(e) {}
+/* ============ TIMER ============ */
+function countdown(elementName, minutes, seconds) {
+    var element = document.getElementById(elementName);
+    if (!element) return;
+    var endTime = (+new Date) + 1000 * (60 * minutes + seconds);
+    function twoDigits(n) { return (n <= 9 ? "0" + n : n); }
+    function updateTimer() {
+        var msLeft = endTime - (+new Date);
+        if (msLeft < 1000) {
+            element.innerHTML = "...";
+            var rt = document.getElementById('refreshTimer');
+            if (rt) rt.classList.add('warning-state');
+            setTimeout(function() {
+                // ✅ Modern reload — filter params preserve karo
+                window.location.href = window.location.pathname + window.location.search;
+            }, 1000);
         } else {
-            body.classList.add('no-blink');
-            if (icon) icon.className = 'fas fa-eye-slash';
-            try { localStorage.setItem('blinkingEnabled', 'false'); } catch(e) {}
-        }
-    }
-
-    function showIsolatedOnly() {
-        var cards = document.querySelectorAll('.broker-card');
-        var isolatedCount = 0;
-        cards.forEach(function(card) {
-            if (card.classList.contains('isolated')) {
-                card.style.display = 'flex';
-                isolatedCount++;
-            } else {
-                card.style.display = 'none';
+            var time = new Date(msLeft);
+            var hours = time.getUTCHours();
+            var mins = time.getUTCMinutes();
+            element.innerHTML = (hours ? hours + ':' + twoDigits(mins) : mins) + ':' + twoDigits(time.getUTCSeconds());
+            var rt = document.getElementById('refreshTimer');
+            if (rt) {
+                if (msLeft < 60000) rt.classList.add('warning-state');
+                else rt.classList.remove('warning-state');
             }
+            setTimeout(updateTimer, time.getUTCMilliseconds() + 500);
+        }
+    }
+    updateTimer();
+}
+
+/* ============ TIME FILTER ============ */
+function toggleTimeFilter() {
+    var content = document.getElementById('timeFilterContent');
+    var toggle = document.querySelector('.time-filter-toggle');
+    if (content) content.classList.toggle('expanded');
+    if (toggle) toggle.classList.toggle('expanded');
+}
+function resetTimeFilter() {
+    window.location.href = window.location.pathname;
+}
+function setQuickFilter(minutes) {
+    var now = new Date();
+    var start = new Date(now.getTime() - minutes * 60000);
+    document.getElementById('fromDateTime').value = formatDateForInput(start);
+    document.getElementById('toDateTime').value = formatDateForInput(now);
+    document.querySelectorAll('.quick-filter-btn').forEach(b => b.classList.remove('active'));
+    if (event && event.target) event.target.classList.add('active');
+    document.getElementById('timeFilterForm').submit();
+}
+function formatDateForInput(date) {
+    var y = date.getFullYear();
+    var m = String(date.getMonth()+1).padStart(2,'0');
+    var d = String(date.getDate()).padStart(2,'0');
+    var h = String(date.getHours()).padStart(2,'0');
+    var min = String(date.getMinutes()).padStart(2,'0');
+    return y + '-' + m + '-' + d + 'T' + h + ':' + min;
+}
+
+/* ============ BLINKING ============ */
+function toggleBlinking() {
+    var body = document.body;
+    var icon = document.getElementById('blinkIcon');
+    if (body.classList.contains('no-blink')) {
+        body.classList.remove('no-blink');
+        if (icon) icon.className = 'fas fa-eye';
+        localStorage.setItem('blinkingEnabled', 'true');
+    } else {
+        body.classList.add('no-blink');
+        if (icon) icon.className = 'fas fa-eye-slash';
+        localStorage.setItem('blinkingEnabled', 'false');
+    }
+}
+
+/* ============ ISO FILTER ============ */
+function showIsolatedOnly() {
+    var cards = document.querySelectorAll('.broker-card');
+    var isolatedCount = 0;
+    cards.forEach(function(card) {
+        if (card.classList.contains('isolated')) { card.style.display = 'flex'; isolatedCount++; }
+        else card.style.display = 'none';
+    });
+    var showAllBtn = document.getElementById('showAllBtn');
+    if (showAllBtn) showAllBtn.style.display = 'inline-flex';
+    var container = document.getElementById('brokerCardsContainer');
+    var existing = document.getElementById('noIsolatedMessage');
+    if (isolatedCount === 0 && !existing) {
+        var div = document.createElement('div');
+        div.id = 'noIsolatedMessage';
+        div.className = 'card';
+        div.style.cssText = 'grid-column: 1 / -1; text-align: center; padding: 3rem 1.5rem;';
+        div.innerHTML = '<i class="fas fa-shield-alt" style="font-size: 3rem; color: var(--text-faint); margin-bottom: 0.9rem;"></i><h3 style="color: var(--text-secondary);">No Isolated Brokers</h3><button class="btn primary" onclick="showAllBrokers()" style="margin-top: 1rem;"><i class="fas fa-globe"></i> Show All</button>';
+        container.appendChild(div);
+    } else if (existing && isolatedCount > 0) existing.remove();
+}
+function showAllBrokers() {
+    document.querySelectorAll('.broker-card').forEach(c => c.style.display = 'flex');
+    var showAllBtn = document.getElementById('showAllBtn');
+    if (showAllBtn) showAllBtn.style.display = 'none';
+    var msg = document.getElementById('noIsolatedMessage');
+    if (msg) msg.remove();
+}
+
+/* ============ OPEN SYS PAGE ============ */
+function openNewPage() {
+    window.open('<%= request.getContextPath() + "/jsp/A_SYS_SERVERWISE_COUNT_LDAP.jsp" %>', '_blank');
+}
+
+/* ============ KEYBOARD SHORTCUTS ============ */
+document.addEventListener('keydown', function(e) {
+    var isRefreshKey = (e.key === 'F5') || (e.ctrlKey && (e.key === 'r' || e.key === 'R'));
+    if (isRefreshKey) {
+        var hasFilter = window.location.search && window.location.search.length > 1;
+        if (hasFilter) { e.preventDefault(); window.location.href = window.location.pathname; return false; }
+    }
+    if (e.ctrlKey && e.key === 'b') { e.preventDefault(); toggleBlinking(); }
+    if (e.ctrlKey && e.key === 'i') { e.preventDefault(); showIsolatedOnly(); }
+    if (e.ctrlKey && e.key === 'a') { e.preventDefault(); showAllBrokers(); }
+});
+
+/* ============ INIT ============ */
+document.addEventListener('DOMContentLoaded', function() {
+    // Blinking preference
+    var blinkingPref = localStorage.getItem('blinkingEnabled');
+    if (blinkingPref === 'false') {
+        document.body.classList.add('no-blink');
+        var bi = document.getElementById('blinkIcon');
+        if (bi) bi.className = 'fas fa-eye-slash';
+    }
+
+    // Timer start — 10 minutes
+    countdown('ten-countdown', 10, 0);
+
+    // Active quick filter highlight
+    var urlParams = new URLSearchParams(window.location.search);
+    var fromDateTime = urlParams.get('fromDateTime');
+    var toDateTime = urlParams.get('toDateTime');
+    if (fromDateTime && toDateTime) {
+        var diffMinutes = Math.round((new Date(toDateTime) - new Date(fromDateTime)) / (1000 * 60));
+        document.querySelectorAll('.quick-filter-btn').forEach(function(btn) {
+            btn.classList.remove('active');
+            var match = btn.getAttribute('onclick')?.match(/\d+/);
+            var minutes = match ? parseInt(match[0]) : 60;
+            if (Math.abs(diffMinutes - minutes) < 5) btn.classList.add('active');
         });
-        document.getElementById('showAllBtn').style.display = 'inline-flex';
-        var container = document.getElementById('brokerCardsContainer');
-        var existing = document.getElementById('noIsolatedMessage');
-        if (isolatedCount === 0 && !existing) {
-            var div = document.createElement('div');
-            div.id = 'noIsolatedMessage';
-            div.className = 'card';
-            div.style.cssText = 'grid-column: 1 / -1; text-align: center; padding: 3rem 1.5rem;';
-            div.innerHTML = '<i class="fas fa-shield-alt" style="font-size: 3rem; color: var(--text-faint); margin-bottom: 0.9rem;"></i><h3 style="color: var(--text-secondary); margin-bottom: 0.5rem; font-size: 1.15rem;">No Isolated Brokers</h3><button class="btn primary" onclick="showAllBrokers()" style="margin-top: 1rem;"><i class="fas fa-globe"></i> Show All</button>';
-            container.appendChild(div);
-        } else if (existing && isolatedCount > 0) {
-            existing.remove();
-        }
     }
-
-    function showSlowOnly() {
-        var cards = document.querySelectorAll('.broker-card');
-        var slowCount = 0;
-        cards.forEach(function(card) {
-            var n = parseInt(card.getAttribute('data-slow') || '0', 10);
-            if (n > 0) { card.style.display = 'flex'; slowCount++; }
-            else { card.style.display = 'none'; }
-        });
-        document.getElementById('showAllBtn').style.display = 'inline-flex';
-        var old = document.getElementById('noIsolatedMessage');
-        if (old) old.remove();
-        var container = document.getElementById('brokerCardsContainer');
-        var existing = document.getElementById('noSlowMessage');
-        if (slowCount === 0 && !existing) {
-            var div = document.createElement('div');
-            div.id = 'noSlowMessage';
-            div.className = 'card';
-            div.style.cssText = 'grid-column: 1 / -1; text-align: center; padding: 3rem 1.5rem;';
-            div.innerHTML = '<i class="fas fa-bolt" style="font-size: 3rem; color: var(--success); margin-bottom: 0.9rem;"></i><h3 style="color: var(--text-secondary); margin-bottom: 0.5rem; font-size: 1.15rem;">No Slow Brokers</h3><button class="btn primary" onclick="showAllBrokers()" style="margin-top: 1rem;"><i class="fas fa-globe"></i> Show All</button>';
-            container.appendChild(div);
-        } else if (existing && slowCount > 0) {
-            existing.remove();
-        }
-    }
-
-    function showAllBrokers() {
-        document.querySelectorAll('.broker-card').forEach(c => c.style.display = 'flex');
-        document.getElementById('showAllBtn').style.display = 'none';
-        var msg = document.getElementById('noIsolatedMessage');
-        if (msg) msg.remove();
-        var msg2 = document.getElementById('noSlowMessage');
-        if (msg2) msg2.remove();
-    }
-
-    function openNewPage() {
-        window.open('<%= request.getContextPath() + "/jsp/A_EXP_SERVERWISE_COUNT_LDAP.jsp" %>', '_blank');
-    }
-
-    /* ============================================================
-       ✅ KEYBOARD SHORTCUTS
-       ============================================================ */
-    document.addEventListener('keydown', function(e) {
-        var isRefreshKey = (e.key === 'F5') ||
-                           (e.ctrlKey && (e.key === 'r' || e.key === 'R')) ||
-                           (e.metaKey && (e.key === 'r' || e.key === 'R'));
-        if (isRefreshKey) {
-            var hasFilter = window.location.search && window.location.search.length > 1;
-            if (hasFilter) {
-                e.preventDefault();
-                window.location.href = window.location.pathname;
-                return false;
-            }
-        }
-        if (e.ctrlKey && e.key === 'b') { e.preventDefault(); toggleBlinking(); }
-        if (e.ctrlKey && e.key === 'i') { e.preventDefault(); showIsolatedOnly(); }
-        if (e.ctrlKey && e.key === 's') { e.preventDefault(); showSlowOnly(); }
-        if (e.ctrlKey && e.key === 'a') { e.preventDefault(); showAllBrokers(); }
-        if (e.ctrlKey && e.key === 'v') { e.preventDefault(); testVoice(); }
-        if (e.ctrlKey && e.key === 'm') { e.preventDefault(); toggleMute(); }
-    });
-
-    /* ============================================================
-       ✅ ON LOAD
-       ============================================================ */
-    document.addEventListener('DOMContentLoaded', function() {
-        var blinkingPref = localStorage.getItem('blinkingEnabled');
-        if (blinkingPref === 'false') {
-            document.body.classList.add('no-blink');
-            var icon = document.getElementById('blinkIcon');
-            if (icon) icon.className = 'fas fa-eye-slash';
-        }
-
-        loadVoicePreferences();
-        updateVoiceUI();
-        countdown('ten-countdown', 10, 0);
-
-        var urlParams = new URLSearchParams(window.location.search);
-        var fromP = urlParams.get('fromDateTime');
-        var toP = urlParams.get('toDateTime');
-        if (fromP && toP) {
-            var diffMinutes = Math.round((new Date(toP) - new Date(fromP)) / (1000 * 60));
-            document.querySelectorAll('.quick-filter-btn').forEach(function(btn) {
-                btn.classList.remove('active');
-                var match = btn.getAttribute('onclick') ? btn.getAttribute('onclick').match(/\d+/) : null;
-                var minutes = match ? parseInt(match[0]) : 60;
-                if (Math.abs(diffMinutes - minutes) < 5) btn.classList.add('active');
-            });
-        }
-
-        // Voice alert auto-play
-        if (getTotalCriticalCount() > 0 && !isMuted) {
-            setTimeout(playVoiceAlert, 1500);
-        }
-    });
-
-    window.addEventListener('beforeunload', function() {
-        try { speechSynthesis.cancel(); } catch(e) {}
-    });
+});
 </script>
 
 </body>
