@@ -1,3 +1,16 @@
+ALTER TABLE SYS_IMPACTED_SERVERS_HOURLY ADD (
+  ABOVE_5S_COUNT NUMBER DEFAULT 0,
+  SLOW_THRESHOLD NUMBER,
+  SLOW_STATUS    VARCHAR2(10)
+);
+
+ALTER TABLE SYS_BROKER_HOURLY_STATS ADD (
+  ABOVE_5S_HITS       NUMBER DEFAULT 0,
+  SLOW_BREACH_SERVERS NUMBER DEFAULT 0,
+  SLOW_THRESHOLD      NUMBER
+);
+
+
 package com.cron;
 
 import java.sql.*;
@@ -26,6 +39,15 @@ public class HourlySysMonitoringCron {
     private static final int THREAD_POOL_SIZE = 1;
     private static final int MAX_RETRIES = 2;
     private static final long RETRY_DELAY_MS = 5000;
+
+    // ===== Slow-request threshold config =====
+    // A backend request is "slow" if (BACKEND_LOG.REQUEST_DATE_TIME - ORCH_API_LOG.REQUEST_DATE_TIME)
+    // is more than SLOW_REQUEST_SEC. A server breaches when its slow count is more than SLOW_COUNT_THRESHOLD.
+    private static final int SLOW_REQUEST_SEC = 5;
+    private static final int SLOW_COUNT_THRESHOLD = 50;
+    // ORCH request always comes BEFORE the backend request, so ORCH_API_LOG is
+    // scanned from (window start - lookback) so early-window backend hits find their orch row.
+    private static final int ORCH_LOOKBACK_MIN = 10;
 
     // Formatter used only for log labels. LocalDateTime has no zone,
     // so pattern must NOT contain 'z'/'zzz'/'Z'/'VV'.
@@ -153,7 +175,8 @@ public class HourlySysMonitoringCron {
                 if (m.contains("ORA-01861") || m.contains("ORA-01858")
                         || m.contains("ORA-01843") || m.contains("ORA-01722")
                         || m.contains("ORA-00904") || m.contains("ORA-00942")
-                        || m.contains("ORA-00933") || m.contains("ORA-00979")) {
+                        || m.contains("ORA-00933") || m.contains("ORA-00979")
+                        || m.contains("ORA-00918")) {
                     return true;
                 }
             }
@@ -170,6 +193,27 @@ public class HourlySysMonitoringCron {
         String month = months[cal.get(Calendar.MONTH)];
         String year = String.valueOf(cal.get(Calendar.YEAR)).substring(2);
         return month + "_" + year;
+    }
+
+    /**
+     * Seconds between two TIMESTAMP columns. EXTRACT counts minutes/hours too
+     * (TO_CHAR + SUBSTR(...,18) reads only the seconds part, so 1 min 2 sec
+     * would be read as 2 sec).
+     */
+    private static String responseSecondsExpr(String later, String earlier) {
+        String diff = "(" + later + " - " + earlier + ")";
+        return "(EXTRACT(DAY FROM " + diff + ") * 86400"
+                + " + EXTRACT(HOUR FROM " + diff + ") * 3600"
+                + " + EXTRACT(MINUTE FROM " + diff + ") * 60"
+                + " + EXTRACT(SECOND FROM " + diff + "))";
+    }
+
+    private static int safeGetInt(ResultSet rs, String columnName) {
+        try {
+            return rs.getInt(columnName);
+        } catch (SQLException e) {
+            return 0;
+        }
     }
 
     private static void executeMonitoring(String partition,
@@ -240,34 +284,53 @@ public class HourlySysMonitoringCron {
                         allIPs.stream().map(ip -> "'" + ip + "'").toArray(String[]::new));
             }
 
-            String baseQuery = "SELECT /*+ PARALLEL(4) */ * FROM (\n" +
+            // Inner source: BACKEND_LOG rows + response time vs ORCH_API_LOG (same URN).
+            // Join is inside this sub-query so the CASE statements can keep using
+            // unqualified SYS_BROKER / SYS_PORT / SYS_IP without ambiguity.
+            // ORCH side is reduced to one row per URN so TOTAL_HITS is never inflated.
+            String sourceQuery =
+                    "SELECT b.SYS_BROKER, b.SYS_PORT, b.SYS_IP,\n" +
+                    "       " + responseSecondsExpr("b.REQUEST_DATE_TIME", "o.FIRST_ORCH_TIME") + " AS RESP_SEC\n" +
+                    "FROM eisapp.BACKEND_LOG PARTITION(" + partition + ") b\n" +
+                    "LEFT JOIN (\n" +
+                    "    SELECT URN, MIN(REQUEST_DATE_TIME) AS FIRST_ORCH_TIME\n" +
+                    "    FROM eisapp.ORCH_API_LOG\n" +
+                    "    WHERE REQUEST_DATE_TIME >= ? AND REQUEST_DATE_TIME < ?\n" +
+                    "    GROUP BY URN\n" +
+                    ") o ON o.URN = b.URN\n" +
+                    "WHERE b.API_NAME != 'AmlockScreeningAck_SYS'\n" +
+                    "  AND ((b.REQUEST_DATE_TIME >= ? AND b.REQUEST_DATE_TIME < ?)\n" +
+                    "       OR (b.REQUEST_DATE_TIME IS NULL AND b.CREATION_DATE_TIME >= ? AND b.CREATION_DATE_TIME < ?))";
+
+            String query = "SELECT /*+ PARALLEL(4) */ * FROM (\n" +
                     "SELECT " + caseStatements + ",\n" +
                     "TRIM(SYS_ip) AS ip,\n" +
-                    "COUNT(1) AS TOTAL_HITS\n" +
-                    "FROM eisapp.BACKEND_LOG PARTITION(" + partition + ")\n" +
-                    "WHERE API_NAME!='AmlockScreeningAck_SYS'";
-
-            String timeCondition =
-                    " AND ((REQUEST_DATE_TIME >= ? AND REQUEST_DATE_TIME < ?) " +
-                    "OR (REQUEST_DATE_TIME IS NULL AND CREATION_DATE_TIME >= ? AND CREATION_DATE_TIME < ?))";
-
-            String query = baseQuery + timeCondition + "\n" +
+                    "COUNT(1) AS TOTAL_HITS,\n" +
+                    "SUM(CASE WHEN RESP_SEC > " + SLOW_REQUEST_SEC + " THEN 1 ELSE 0 END) AS ABOVE_5S\n" +
+                    "FROM (\n" + sourceQuery + "\n)\n" +
                     "GROUP BY " + caseStatements1 + ", TRIM(SYS_ip))\n" +
-                    "PIVOT (SUM(TOTAL_HITS) AS TOTAL_HITS FOR ip IN (" + IPs + "))\n" +
+                    "PIVOT (SUM(TOTAL_HITS) AS TOTAL_HITS, SUM(ABOVE_5S) AS ABOVE_5S FOR ip IN (" + IPs + "))\n" +
                     "ORDER BY \n" + orderByBroker;
 
             System.out.println(nowLabel()
                     + " Executing SYS query: start=" + LOG_TIME_FMT.format(toLocal(startTime))
                     + ", end=" + LOG_TIME_FMT.format(toLocal(endTime))
                     + ", brokers=" + brokerMapping.size()
-                    + ", IPs=" + allIPs.size());
+                    + ", IPs=" + allIPs.size()
+                    + ", slowRule=>" + SLOW_REQUEST_SEC + "s, threshold=>" + SLOW_COUNT_THRESHOLD);
+
+            Timestamp startTs = new Timestamp(startTime.getTime());
+            Timestamp endTs = new Timestamp(endTime.getTime());
+            Timestamp orchStartTs = new Timestamp(startTime.getTime() - ORCH_LOOKBACK_MIN * 60_000L);
 
             long execStart = System.currentTimeMillis();
             ps = iibConn.prepareStatement(query);
-            ps.setTimestamp(1, new Timestamp(startTime.getTime()));
-            ps.setTimestamp(2, new Timestamp(endTime.getTime()));
-            ps.setTimestamp(3, new Timestamp(startTime.getTime()));
-            ps.setTimestamp(4, new Timestamp(endTime.getTime()));
+            ps.setTimestamp(1, orchStartTs); // orch window start (- lookback)
+            ps.setTimestamp(2, endTs);       // orch window end
+            ps.setTimestamp(3, startTs);
+            ps.setTimestamp(4, endTs);
+            ps.setTimestamp(5, startTs);
+            ps.setTimestamp(6, endTs);
             ps.setFetchSize(FETCH_SIZE);
             ps.setQueryTimeout(QUERY_TIMEOUT_SECONDS);
 
@@ -295,12 +358,15 @@ public class HourlySysMonitoringCron {
             // -------- prepare inserts --------
             String insertBrokerSQL = "INSERT INTO SYS_BROKER_HOURLY_STATS " +
                     "(RUN_START, RUN_END, BROKER, PORT, TOTAL_HITS, HEALTHY_SERVERS, WARNING_SERVERS, " +
-                    "CRITICAL_SERVERS, ISOLATED_SERVERS, TOTAL_SERVERS, STATUS, QUERY_DURATION_SEC) " +
-                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
+                    "CRITICAL_SERVERS, ISOLATED_SERVERS, TOTAL_SERVERS, STATUS, QUERY_DURATION_SEC, " +
+                    "ABOVE_5S_HITS, SLOW_BREACH_SERVERS, SLOW_THRESHOLD) " +
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
             insertBrokerStmt = reportConn.prepareStatement(insertBrokerSQL);
 
             String insertImpactedSQL = "INSERT INTO SYS_IMPACTED_SERVERS_HOURLY " +
-                    "(RUN_START, RUN_END, BROKER, IP, HITS, STATUS) VALUES (?, ?, ?, ?, ?, ?)";
+                    "(RUN_START, RUN_END, BROKER, IP, HITS, STATUS, " +
+                    "ABOVE_5S_COUNT, SLOW_THRESHOLD, SLOW_STATUS) " +
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)";
             insertImpactedStmt = reportConn.prepareStatement(insertImpactedSQL);
 
             // -------- process results --------
@@ -308,11 +374,13 @@ public class HourlySysMonitoringCron {
             int brokerCount = 0;
             int impactedCount = 0;
             int isolatedCountTotal = 0;
+            int slowBreachTotal = 0;
 
             while (rs.next()) {
                 String broker = rs.getString("broker");
                 String port = rs.getString("PORT");
                 int totalHits = 0;
+                int brokerAbove5s = 0;
                 List<String> brokerSpecificIPs = brokerIPMapping.get(broker);
                 if (brokerSpecificIPs == null) brokerSpecificIPs = new ArrayList<>();
 
@@ -320,17 +388,14 @@ public class HourlySysMonitoringCron {
                 List<Integer> hitValues = new ArrayList<>();
 
                 for (String ip : brokerSpecificIPs) {
-                    String columnName = "'" + ip + "'_TOTAL_HITS";
                     Map<String, String> serverInfo = new HashMap<>();
-                    int hits = 0;
-                    try {
-                        hits = rs.getInt(columnName);
-                    } catch (SQLException e) {
-                        hits = 0;
-                    }
+                    int hits = safeGetInt(rs, "'" + ip + "'_TOTAL_HITS");
+                    int above5s = safeGetInt(rs, "'" + ip + "'_ABOVE_5S");
                     totalHits += hits;
+                    brokerAbove5s += above5s;
                     serverInfo.put("ip", ip);
                     serverInfo.put("hits", String.valueOf(hits));
+                    serverInfo.put("above5s", String.valueOf(above5s));
                     String[] parts = ip.split("\\.");
                     serverInfo.put("displayIP",
                             (parts.length >= 4 ? parts[2] + "." + parts[3] : ip));
@@ -351,10 +416,12 @@ public class HourlySysMonitoringCron {
                 int warningCount = 0;
                 int isolatedCount = 0;
                 int healthyCount = 0;
+                int slowBreachCount = 0;
 
                 for (Map<String, String> server : serverList) {
                     String ip = server.get("ip");
                     int serverHit = Integer.parseInt(server.get("hits"));
+                    int serverAbove5s = Integer.parseInt(server.get("above5s"));
                     String status;
                     boolean isIsolated = false;
                     if (isolatedBrokers.containsKey(ip)
@@ -379,16 +446,32 @@ public class HourlySysMonitoringCron {
                         healthyCount++;
                     }
 
+                    // ----- slow-request threshold check (> 5 sec count > 50) -----
+                    String slowStatus;
+                    if (serverAbove5s > SLOW_COUNT_THRESHOLD) {
+                        slowStatus = "BREACHED";
+                        slowBreachCount++;
+                        System.out.println(nowLabel() + " SLOW BREACH: broker=" + broker
+                                + ", ip=" + ip + ", above" + SLOW_REQUEST_SEC + "s="
+                                + serverAbove5s + " (threshold " + SLOW_COUNT_THRESHOLD + ")");
+                    } else {
+                        slowStatus = "OK";
+                    }
+
                     // Insert row for every server (healthy / warning / critical / isolated)
-                    insertImpactedStmt.setTimestamp(1, new Timestamp(startTime.getTime()));
-                    insertImpactedStmt.setTimestamp(2, new Timestamp(endTime.getTime()));
+                    insertImpactedStmt.setTimestamp(1, startTs);
+                    insertImpactedStmt.setTimestamp(2, endTs);
                     insertImpactedStmt.setString(3, broker);
                     insertImpactedStmt.setString(4, ip);
                     insertImpactedStmt.setInt(5, serverHit);
                     insertImpactedStmt.setString(6, status);
+                    insertImpactedStmt.setInt(7, serverAbove5s);
+                    insertImpactedStmt.setInt(8, SLOW_COUNT_THRESHOLD);
+                    insertImpactedStmt.setString(9, slowStatus);
                     insertImpactedStmt.addBatch();
                 }
                 isolatedCountTotal += isolatedCount;
+                slowBreachTotal += slowBreachCount;
 
                 String brokerStatus;
                 if (isolatedCount > 0) brokerStatus = "isolated";
@@ -408,6 +491,9 @@ public class HourlySysMonitoringCron {
                 insertBrokerStmt.setInt(10, serverList.size());
                 insertBrokerStmt.setString(11, brokerStatus);
                 insertBrokerStmt.setDouble(12, execDurationSec);
+                insertBrokerStmt.setInt(13, brokerAbove5s);
+                insertBrokerStmt.setInt(14, slowBreachCount);
+                insertBrokerStmt.setInt(15, SLOW_COUNT_THRESHOLD);
                 insertBrokerStmt.addBatch();
                 brokerCount++;
             }
@@ -420,7 +506,8 @@ public class HourlySysMonitoringCron {
                     + " Processing done in " + sec(System.currentTimeMillis() - procStart)
                     + " (brokers=" + brokerCount
                     + ", impacted=" + impactedCount
-                    + ", isolated=" + isolatedCountTotal + ")");
+                    + ", isolated=" + isolatedCountTotal
+                    + ", slowBreaches=" + slowBreachTotal + ")");
 
             long totalDuration = System.currentTimeMillis() - methodStart;
             System.out.println(nowLabel()
@@ -448,6 +535,8 @@ public class HourlySysMonitoringCron {
 
     // ========== Helper methods (SYS versions) ==========
     private static void fetchBrokerPortMappings(Connection con) throws SQLException {
+        brokerMapping.clear();
+        portMapping.clear();
         String query = "SELECT BROKER_NAME, SYS_PORT, MAPPED_PORT FROM SYS_BROKER_PORT_MAPPING";
         try (Statement stmt = con.createStatement();
              ResultSet rs = stmt.executeQuery(query)) {
@@ -464,6 +553,7 @@ public class HourlySysMonitoringCron {
     }
 
     private static void fetchBrokerOrderMappings(Connection con) throws SQLException {
+        brokerOrderMapping.clear();
         String query = "SELECT BROKER_NAME, ORDER_NUMBER FROM SYS_BROKER_PORT_MAPPING";
         try (Statement stmt = con.createStatement();
              ResultSet rs = stmt.executeQuery(query)) {
@@ -478,6 +568,8 @@ public class HourlySysMonitoringCron {
     }
 
     private static void fetchBrokerIPMappings(Connection con, String currentEnvironment) throws SQLException {
+        // Cleared so a retry does not add every IP a second time.
+        brokerIPMapping.clear();
         String query = "SELECT DISTINCT a.SYS_IP, a.SYS_BROKER_NAME FROM SYS_IP_BROKER_DETAILS a ORDER BY a.SYS_BROKER_NAME, a.SYS_IP";
         try (Statement stmt = con.createStatement();
              ResultSet rs = stmt.executeQuery(query)) {
