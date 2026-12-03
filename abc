@@ -1,3 +1,861 @@
-ALTER TABLE EXP_IMPACTED_SERVERS_HOURLY DROP (AVG_DURATION_SEC, MAX_DURATION_SEC);
+ALTER TABLE EXP_IMPACTED_SERVERS_HOURLY ADD (
+  ABOVE_5S_COUNT NUMBER DEFAULT 0,
+  SLOW_THRESHOLD NUMBER,
+  SLOW_STATUS    VARCHAR2(10)
+);
 
-ALTER TABLE EXP_BROKER_HOURLY_STATS DROP (AVG_DURATION_SEC, MAX_DURATION_SEC);
+ALTER TABLE EXP_BROKER_HOURLY_STATS ADD (
+  ABOVE_5S_HITS       NUMBER DEFAULT 0,
+  SLOW_BREACH_SERVERS NUMBER DEFAULT 0,
+  SLOW_THRESHOLD      NUMBER
+);
+
+
+
+package com.cron;
+
+import java.sql.*;
+import java.time.LocalDateTime;
+import java.time.format.DateTimeFormatter;
+import java.util.*;
+import java.util.Locale;
+import java.util.concurrent.*;
+import java.util.stream.Collectors;
+
+import com.jdbc.DBUtilityAuto;
+import org.json.JSONArray;
+import org.json.JSONObject;
+
+import javax.net.ssl.*;
+import java.io.BufferedReader;
+import java.io.InputStreamReader;
+import java.net.HttpURLConnection;
+import java.net.URL;
+import java.security.cert.X509Certificate;
+
+public class HourlyExpMonitoringCron {
+
+    private static final int QUERY_TIMEOUT_SECONDS = 1800;
+    private static final int FETCH_SIZE = 1000;
+    private static final int THREAD_POOL_SIZE = 1;
+    private static final int MAX_RETRIES = 2;
+    private static final long RETRY_DELAY_MS = 5000;
+
+    // ===== Slow-request threshold config =====
+    // A request is "slow" if its response time is more than SLOW_REQUEST_SEC.
+    // A server breaches when its slow-request count is more than SLOW_COUNT_THRESHOLD.
+    private static final int SLOW_REQUEST_SEC = 5;
+    private static final int SLOW_COUNT_THRESHOLD = 50;
+    // Extra minutes to look ahead in ORCH_API_LOG, so requests that arrive near the
+    // end of the window still find their orch row.
+    private static final int ORCH_LOOKAHEAD_MIN = 10;
+
+    // Formatter used only for log labels. LocalDateTime has no zone,
+    // so pattern must NOT contain 'z'/'zzz'/'Z'/'VV'.
+    private static final DateTimeFormatter LOG_TIME_FMT =
+            DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss", Locale.ENGLISH);
+
+    // Mapping structures
+    private static Map<String, String> brokerMapping = new HashMap<>();
+    private static Map<String, String> portMapping = new HashMap<>();
+    private static Map<String, Integer> brokerOrderMapping = new HashMap<>();
+    private static Map<String, List<String>> brokerIPMapping = new HashMap<>();
+    private static Map<String, Map<String, Boolean>> isolatedBrokers = new HashMap<>();
+
+    // Cached flag status — read once, reused for the whole run
+    private static volatile String flagStatus = "DR";
+
+    private static String nowLabel() {
+        return "[" + LocalDateTime.now().format(LOG_TIME_FMT) + "]";
+    }
+
+    private static String sec(long ms) {
+        return String.format(Locale.ENGLISH, "%.2f sec", ms / 1000.0);
+    }
+
+    public static void main(String[] args) {
+        Calendar cal = Calendar.getInstance();
+        cal.set(Calendar.SECOND, 0);
+        cal.set(Calendar.MILLISECOND, 0);
+        int minute = cal.get(Calendar.MINUTE);
+        int roundedMinute = (minute / 10) * 10;
+        cal.set(Calendar.MINUTE, roundedMinute);
+        java.util.Date endTime = cal.getTime();
+        cal.add(Calendar.MINUTE, -60);
+        java.util.Date startTime = cal.getTime();
+
+        System.out.println(nowLabel()
+                + " Running EXP Monitoring Cron (10-min trigger, 60-min window): "
+                + LOG_TIME_FMT.format(toLocal(startTime)) + " to "
+                + LOG_TIME_FMT.format(toLocal(endTime)));
+
+        final String partition = getPartition(startTime);
+        System.out.println(nowLabel() + " Using partition: " + partition);
+
+        ExecutorService executor = Executors.newFixedThreadPool(THREAD_POOL_SIZE);
+
+        long batchStart = System.currentTimeMillis();
+
+        Future<?> future = executor.submit(() -> {
+            String threadName = Thread.currentThread().getName();
+            System.out.println("[" + threadName + "] " + nowLabel()
+                    + " Starting EXP Monitoring");
+            int attempt = 1;
+            boolean success = false;
+            while (!success && attempt <= MAX_RETRIES) {
+                long queryStart = System.currentTimeMillis();
+                try {
+                    executeMonitoring(partition, startTime, endTime);
+                    success = true;
+                    long queryDuration = System.currentTimeMillis() - queryStart;
+                    System.out.println("[" + threadName + "] " + nowLabel()
+                            + " EXP Monitoring completed successfully in "
+                            + sec(queryDuration) + " (attempt " + attempt + ")");
+                } catch (Exception e) {
+                    long queryDuration = System.currentTimeMillis() - queryStart;
+                    System.err.println("[" + threadName + "] " + nowLabel()
+                            + " Attempt " + attempt + " failed after "
+                            + sec(queryDuration) + ": " + e.getMessage());
+
+                    if (isNonRetryable(e)) {
+                        System.err.println("[" + threadName + "] " + nowLabel()
+                                + " Non-retryable error; aborting retries.");
+                        e.printStackTrace();
+                        break;
+                    }
+
+                    if (attempt == MAX_RETRIES) {
+                        e.printStackTrace();
+                    } else {
+                        try {
+                            long delay = RETRY_DELAY_MS * attempt;
+                            System.out.println("[" + threadName + "] " + nowLabel()
+                                    + " Retrying after " + sec(delay));
+                            Thread.sleep(delay);
+                        } catch (InterruptedException ie) {
+                            Thread.currentThread().interrupt();
+                            break;
+                        }
+                    }
+                    attempt++;
+                }
+            }
+            if (!success) {
+                System.err.println("[" + threadName + "] " + nowLabel()
+                        + " EXP Monitoring failed after " + MAX_RETRIES + " attempts.");
+            }
+        });
+
+        executor.shutdown();
+        try {
+            if (!executor.awaitTermination(60, TimeUnit.MINUTES)) {
+                executor.shutdownNow();
+                System.err.println(nowLabel()
+                        + " Tasks did not finish within timeout");
+            }
+        } catch (InterruptedException e) {
+            executor.shutdownNow();
+            Thread.currentThread().interrupt();
+        }
+
+        long totalTime = System.currentTimeMillis() - batchStart;
+        System.out.println(nowLabel() + " EXP Monitoring completed in " + sec(totalTime));
+    }
+
+    private static LocalDateTime toLocal(java.util.Date d) {
+        return LocalDateTime.ofInstant(d.toInstant(), java.time.ZoneId.systemDefault());
+    }
+
+    private static boolean isNonRetryable(Throwable t) {
+        Throwable cause = t;
+        while (cause != null) {
+            if (cause instanceof SQLDataException) return true;
+            String msg = cause.getMessage();
+            if (msg != null) {
+                String m = msg.toUpperCase(Locale.ENGLISH);
+                if (m.contains("ORA-01861") || m.contains("ORA-01858")
+                        || m.contains("ORA-01843") || m.contains("ORA-01722")
+                        || m.contains("ORA-00904") || m.contains("ORA-00942")
+                        || m.contains("ORA-00933") || m.contains("ORA-00979")
+                        || m.contains("ORA-00918")) {
+                    return true;
+                }
+            }
+            cause = cause.getCause();
+        }
+        return false;
+    }
+
+    private static String getPartition(java.util.Date fromDate) {
+        Calendar cal = Calendar.getInstance();
+        cal.setTime(fromDate);
+        String[] months = {"JAN","FEB","MAR","APR","MAY","JUN",
+                "JUL","AUG","SEP","OCT","NOV","DEC"};
+        String month = months[cal.get(Calendar.MONTH)];
+        String year = String.valueOf(cal.get(Calendar.YEAR)).substring(2);
+        return month + "_" + year;
+    }
+
+    /**
+     * Response time in seconds between API_LOG request and the first ORCH_API_LOG
+     * request for the same URN. Uses EXTRACT on the interval, so minutes/hours are
+     * counted too (the TO_CHAR/SUBSTR(...,18) trick reads only the seconds part,
+     * so 1 min 2 sec would be read as 2 sec).
+     */
+    private static String responseSecondsExpr(String later, String earlier) {
+        String diff = "(" + later + " - " + earlier + ")";
+        return "(EXTRACT(DAY FROM " + diff + ") * 86400"
+                + " + EXTRACT(HOUR FROM " + diff + ") * 3600"
+                + " + EXTRACT(MINUTE FROM " + diff + ") * 60"
+                + " + EXTRACT(SECOND FROM " + diff + "))";
+    }
+
+    private static void executeMonitoring(String partition,
+                                          java.util.Date startTime,
+                                          java.util.Date endTime) throws Exception {
+        long methodStart = System.currentTimeMillis();
+        Connection reportConn = null;
+        Connection iibConn = null;
+        PreparedStatement ps = null;
+        ResultSet rs = null;
+        PreparedStatement insertBrokerStmt = null;
+        PreparedStatement insertImpactedStmt = null;
+        PreparedStatement deleteBrokerStmt = null;
+        PreparedStatement deleteImpactedStmt = null;
+
+        try {
+            // -------- connections --------
+            long connStart = System.currentTimeMillis();
+            reportConn = DBUtilityAuto.getReportDBConnection();
+            iibConn = DBUtilityAuto.getIIBDBConnection();
+            if (reportConn == null || iibConn == null) {
+                throw new SQLException("Could not get database connections");
+            }
+            reportConn.setAutoCommit(false);
+            iibConn.setAutoCommit(false);
+            System.out.println(nowLabel()
+                    + " Connections acquired in " + sec(System.currentTimeMillis() - connStart));
+
+            // -------- fetch flag once --------
+            try (Statement stmt = reportConn.createStatement();
+                 ResultSet rss = stmt.executeQuery("SELECT FLAG FROM connection_master")) {
+                if (rss.next()) {
+                    String f = rss.getString("FLAG");
+                    if (f != null && !f.trim().isEmpty()) {
+                        flagStatus = f.trim();
+                    }
+                }
+            }
+            System.out.println(nowLabel() + " Flag status: " + flagStatus);
+
+            // -------- fetch mappings --------
+            long mapStart = System.currentTimeMillis();
+            fetchBrokerPortMappings(reportConn);
+            fetchBrokerOrderMappings(reportConn);
+            fetchBrokerIPMappings(reportConn, flagStatus);
+            System.out.println(nowLabel()
+                    + " Mappings loaded in " + sec(System.currentTimeMillis() - mapStart));
+
+            // -------- fetch isolation data --------
+            long isoStart = System.currentTimeMillis();
+            JSONObject urlData = fetchURLData();
+            detectIsolatedBrokers(urlData);
+            System.out.println(nowLabel()
+                    + " Isolation data loaded in " + sec(System.currentTimeMillis() - isoStart));
+
+            // -------- build dynamic SQL --------
+            String caseStatements = generateCaseStatements();
+            String caseStatements1 = generateCaseStatements1();
+            String orderByBroker = generateDynamicOrderByClause();
+
+            Set<String> allIPs = new LinkedHashSet<>();
+            for (List<String> ips : brokerIPMapping.values()) {
+                allIPs.addAll(ips);
+            }
+            String IPs = "";
+            if (!allIPs.isEmpty()) {
+                IPs = String.join(",",
+                        allIPs.stream().map(ip -> "'" + ip + "'").toArray(String[]::new));
+            }
+
+            // Inner source: API_LOG rows + response time (API_LOG -> ORCH_API_LOG by URN).
+            // The join is done inside this sub-query so the CASE statements below can
+            // keep using unqualified BROKER_NAME / EXP_PORT / EXP_IP without ambiguity.
+            // ORCH side is reduced to one row per URN (first orch hit) so TOTAL_HITS
+            // is never inflated by multiple orch rows.
+            String sourceQuery =
+                    "SELECT a.BROKER_NAME, a.EXP_PORT, a.EXP_IP,\n" +
+                    "       " + responseSecondsExpr("o.FIRST_ORCH_TIME", "a.REQUEST_DATE_TIME") + " AS RESP_SEC\n" +
+                    "FROM eisapp.API_LOG PARTITION(" + partition + ") a\n" +
+                    "LEFT JOIN (\n" +
+                    "    SELECT URN, MIN(REQUEST_DATE_TIME) AS FIRST_ORCH_TIME\n" +
+                    "    FROM eisapp.ORCH_API_LOG\n" +
+                    "    WHERE REQUEST_DATE_TIME >= ? AND REQUEST_DATE_TIME < ?\n" +
+                    "    GROUP BY URN\n" +
+                    ") o ON o.URN = a.URN\n" +
+                    "WHERE a.API_NAME != 'AmlockScreeningAck_EXP'\n" +
+                    "  AND ((a.REQUEST_DATE_TIME >= ? AND a.REQUEST_DATE_TIME < ?)\n" +
+                    "       OR (a.REQUEST_DATE_TIME IS NULL AND a.CREATION_DATE_TIME >= ? AND a.CREATION_DATE_TIME < ?))";
+
+            String query = "SELECT /*+ PARALLEL(4) */ * FROM (\n" +
+                    "SELECT " + caseStatements + ",\n" +
+                    "TRIM(EXP_ip) AS ip,\n" +
+                    "COUNT(1) AS TOTAL_HITS,\n" +
+                    "SUM(CASE WHEN RESP_SEC > " + SLOW_REQUEST_SEC + " THEN 1 ELSE 0 END) AS ABOVE_5S\n" +
+                    "FROM (\n" + sourceQuery + "\n)\n" +
+                    "GROUP BY " + caseStatements1 + ", TRIM(EXP_ip))\n" +
+                    "PIVOT (SUM(TOTAL_HITS) AS TOTAL_HITS, SUM(ABOVE_5S) AS ABOVE_5S FOR ip IN (" + IPs + "))\n" +
+                    "ORDER BY \n" + orderByBroker;
+
+            System.out.println(nowLabel()
+                    + " Executing query: start=" + LOG_TIME_FMT.format(toLocal(startTime))
+                    + ", end=" + LOG_TIME_FMT.format(toLocal(endTime))
+                    + ", brokers=" + brokerMapping.size()
+                    + ", IPs=" + allIPs.size()
+                    + ", slowRule=>" + SLOW_REQUEST_SEC + "s, threshold=>" + SLOW_COUNT_THRESHOLD);
+
+            Timestamp startTs = new Timestamp(startTime.getTime());
+            Timestamp endTs = new Timestamp(endTime.getTime());
+            Timestamp orchEndTs = new Timestamp(endTime.getTime() + ORCH_LOOKAHEAD_MIN * 60_000L);
+
+            long execStart = System.currentTimeMillis();
+            ps = iibConn.prepareStatement(query);
+            ps.setTimestamp(1, startTs);    // orch window start
+            ps.setTimestamp(2, orchEndTs);  // orch window end (+ lookahead)
+            ps.setTimestamp(3, startTs);
+            ps.setTimestamp(4, endTs);
+            ps.setTimestamp(5, startTs);
+            ps.setTimestamp(6, endTs);
+            ps.setFetchSize(FETCH_SIZE);
+            ps.setQueryTimeout(QUERY_TIMEOUT_SECONDS);
+
+            rs = ps.executeQuery();
+            long execDurationMs = System.currentTimeMillis() - execStart;
+            double execDurationSec = execDurationMs / 1000.0;
+            System.out.println(nowLabel()
+                    + " Query executed in " + sec(execDurationMs));
+
+            // -------- delete old data for this window --------
+            long deleteStart = System.currentTimeMillis();
+            String deleteBrokerSQL = "DELETE FROM EXP_BROKER_HOURLY_STATS WHERE RUN_START = ? AND RUN_END = ?";
+            String deleteImpactedSQL = "DELETE FROM EXP_IMPACTED_SERVERS_HOURLY WHERE RUN_START = ? AND RUN_END = ?";
+            deleteBrokerStmt = reportConn.prepareStatement(deleteBrokerSQL);
+            deleteImpactedStmt = reportConn.prepareStatement(deleteImpactedSQL);
+            deleteBrokerStmt.setTimestamp(1, startTs);
+            deleteBrokerStmt.setTimestamp(2, endTs);
+            deleteImpactedStmt.setTimestamp(1, startTs);
+            deleteImpactedStmt.setTimestamp(2, endTs);
+            deleteBrokerStmt.executeUpdate();
+            deleteImpactedStmt.executeUpdate();
+            System.out.println(nowLabel()
+                    + " Deleted old window rows in " + sec(System.currentTimeMillis() - deleteStart));
+
+            // -------- prepare inserts --------
+            String insertBrokerSQL = "INSERT INTO EXP_BROKER_HOURLY_STATS " +
+                    "(RUN_START, RUN_END, BROKER, PORT, TOTAL_HITS, HEALTHY_SERVERS, WARNING_SERVERS, " +
+                    "CRITICAL_SERVERS, ISOLATED_SERVERS, TOTAL_SERVERS, STATUS, QUERY_DURATION_SEC, " +
+                    "ABOVE_5S_HITS, SLOW_BREACH_SERVERS, SLOW_THRESHOLD) " +
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
+            insertBrokerStmt = reportConn.prepareStatement(insertBrokerSQL);
+
+            String insertImpactedSQL = "INSERT INTO EXP_IMPACTED_SERVERS_HOURLY " +
+                    "(RUN_START, RUN_END, BROKER, IP, HITS, STATUS, " +
+                    "ABOVE_5S_COUNT, SLOW_THRESHOLD, SLOW_STATUS) " +
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)";
+            insertImpactedStmt = reportConn.prepareStatement(insertImpactedSQL);
+
+            // -------- process results --------
+            long procStart = System.currentTimeMillis();
+            int brokerCount = 0;
+            int impactedCount = 0;
+            int isolatedCountTotal = 0;
+            int slowBreachTotal = 0;
+
+            while (rs.next()) {
+                String broker = rs.getString("broker");
+                String port = rs.getString("PORT");
+                int totalHits = 0;
+                int brokerAbove5s = 0;
+                List<String> brokerSpecificIPs = brokerIPMapping.get(broker);
+                if (brokerSpecificIPs == null) brokerSpecificIPs = new ArrayList<>();
+
+                List<Map<String, String>> serverList = new ArrayList<>();
+                List<Integer> hitValues = new ArrayList<>();
+
+                for (String ip : brokerSpecificIPs) {
+                    Map<String, String> serverInfo = new HashMap<>();
+                    int hits = safeGetInt(rs, "'" + ip + "'_TOTAL_HITS");
+                    int above5s = safeGetInt(rs, "'" + ip + "'_ABOVE_5S");
+
+                    totalHits += hits;
+                    brokerAbove5s += above5s;
+                    serverInfo.put("ip", ip);
+                    serverInfo.put("hits", String.valueOf(hits));
+                    serverInfo.put("above5s", String.valueOf(above5s));
+                    String[] parts = ip.split("\\.");
+                    serverInfo.put("displayIP",
+                            (parts.length >= 4 ? parts[2] + "." + parts[3] : ip));
+                    serverList.add(serverInfo);
+                    hitValues.add(hits);
+                }
+
+                int sumHits = 0;
+                int validServerCount = 0;
+                for (Integer hit : hitValues) {
+                    if (hit > 0) { sumHits += hit; validServerCount++; }
+                }
+                double averageHits = (validServerCount != 0)
+                        ? (double) sumHits / validServerCount : 0;
+                double threshold = averageHits * 0.90;
+
+                int criticalCount = 0;
+                int warningCount = 0;
+                int isolatedCount = 0;
+                int healthyCount = 0;
+                int slowBreachCount = 0;
+
+                for (Map<String, String> server : serverList) {
+                    String ip = server.get("ip");
+                    int serverHit = Integer.parseInt(server.get("hits"));
+                    int serverAbove5s = Integer.parseInt(server.get("above5s"));
+                    String status;
+                    boolean isIsolated = false;
+                    if (isolatedBrokers.containsKey(ip)
+                            && isolatedBrokers.get(ip).containsKey(broker)) {
+                        isIsolated = isolatedBrokers.get(ip).get(broker);
+                    }
+
+                    if (isIsolated) {
+                        status = "isolated";
+                        isolatedCount++;
+                        impactedCount++;
+                    } else if (serverHit == 0) {
+                        status = "critical";
+                        criticalCount++;
+                        impactedCount++;
+                    } else if (serverHit < threshold) {
+                        status = "warning";
+                        warningCount++;
+                        impactedCount++;
+                    } else {
+                        status = "healthy";
+                        healthyCount++;
+                    }
+
+                    // ----- slow-request threshold check (> 5 sec count > 50) -----
+                    String slowStatus;
+                    if (serverAbove5s > SLOW_COUNT_THRESHOLD) {
+                        slowStatus = "BREACHED";
+                        slowBreachCount++;
+                        System.out.println(nowLabel() + " SLOW BREACH: broker=" + broker
+                                + ", ip=" + ip + ", above" + SLOW_REQUEST_SEC + "s="
+                                + serverAbove5s + " (threshold " + SLOW_COUNT_THRESHOLD + ")");
+                    } else {
+                        slowStatus = "OK";
+                    }
+
+                    // Insert row for every server (healthy / warning / critical / isolated)
+                    insertImpactedStmt.setTimestamp(1, startTs);
+                    insertImpactedStmt.setTimestamp(2, endTs);
+                    insertImpactedStmt.setString(3, broker);
+                    insertImpactedStmt.setString(4, ip);
+                    insertImpactedStmt.setInt(5, serverHit);
+                    insertImpactedStmt.setString(6, status);
+                    insertImpactedStmt.setInt(7, serverAbove5s);
+                    insertImpactedStmt.setInt(8, SLOW_COUNT_THRESHOLD);
+                    insertImpactedStmt.setString(9, slowStatus);
+                    insertImpactedStmt.addBatch();
+                }
+                isolatedCountTotal += isolatedCount;
+                slowBreachTotal += slowBreachCount;
+
+                String brokerStatus;
+                if (isolatedCount > 0) brokerStatus = "isolated";
+                else if (criticalCount > 0) brokerStatus = "critical";
+                else if (warningCount > 0) brokerStatus = "warning";
+                else brokerStatus = "healthy";
+
+                insertBrokerStmt.setTimestamp(1, startTs);
+                insertBrokerStmt.setTimestamp(2, endTs);
+                insertBrokerStmt.setString(3, broker);
+                insertBrokerStmt.setString(4, port);
+                insertBrokerStmt.setInt(5, totalHits);
+                insertBrokerStmt.setInt(6, healthyCount);
+                insertBrokerStmt.setInt(7, warningCount);
+                insertBrokerStmt.setInt(8, criticalCount);
+                insertBrokerStmt.setInt(9, isolatedCount);
+                insertBrokerStmt.setInt(10, serverList.size());
+                insertBrokerStmt.setString(11, brokerStatus);
+                insertBrokerStmt.setDouble(12, execDurationSec);
+                insertBrokerStmt.setInt(13, brokerAbove5s);
+                insertBrokerStmt.setInt(14, slowBreachCount);
+                insertBrokerStmt.setInt(15, SLOW_COUNT_THRESHOLD);
+                insertBrokerStmt.addBatch();
+                brokerCount++;
+            }
+
+            insertBrokerStmt.executeBatch();
+            insertImpactedStmt.executeBatch();
+            reportConn.commit();
+
+            System.out.println(nowLabel()
+                    + " Processing done in " + sec(System.currentTimeMillis() - procStart)
+                    + " (brokers=" + brokerCount
+                    + ", impacted=" + impactedCount
+                    + ", isolated=" + isolatedCountTotal
+                    + ", slowBreaches=" + slowBreachTotal + ")");
+
+            long totalDuration = System.currentTimeMillis() - methodStart;
+            System.out.println(nowLabel()
+                    + " EXP Monitoring inserted " + brokerCount
+                    + " brokers and " + impactedCount
+                    + " impacted servers. Total time: " + sec(totalDuration));
+
+        } catch (SQLException e) {
+            if (reportConn != null) { try { reportConn.rollback(); } catch (SQLException ex) {} }
+            throw e;
+        } catch (Exception e) {
+            if (reportConn != null) { try { reportConn.rollback(); } catch (SQLException ex) {} }
+            throw e;
+        } finally {
+            try { if (rs != null) rs.close(); } catch (SQLException e) {}
+            try { if (ps != null) ps.close(); } catch (SQLException e) {}
+            try { if (insertBrokerStmt != null) insertBrokerStmt.close(); } catch (SQLException e) {}
+            try { if (insertImpactedStmt != null) insertImpactedStmt.close(); } catch (SQLException e) {}
+            try { if (deleteBrokerStmt != null) deleteBrokerStmt.close(); } catch (SQLException e) {}
+            try { if (deleteImpactedStmt != null) deleteImpactedStmt.close(); } catch (SQLException e) {}
+            if (reportConn != null) { try { reportConn.setAutoCommit(true); reportConn.close(); } catch (SQLException e) {} }
+            if (iibConn != null) { try { iibConn.setAutoCommit(true); iibConn.close(); } catch (SQLException e) {} }
+        }
+    }
+
+    private static int safeGetInt(ResultSet rs, String columnName) {
+        try {
+            return rs.getInt(columnName);
+        } catch (SQLException e) {
+            return 0;
+        }
+    }
+
+    // ========== Helper methods ==========
+    private static void fetchBrokerPortMappings(Connection con) throws SQLException {
+        brokerMapping.clear();
+        portMapping.clear();
+        String query = "SELECT BROKER_NAME, EXP_PORT, MAPPED_PORT FROM EXP_BROKER_PORT_MAPPING";
+        try (Statement stmt = con.createStatement();
+             ResultSet rs = stmt.executeQuery(query)) {
+            while (rs.next()) {
+                String brokerName = rs.getString("BROKER_NAME");
+                String expPort = rs.getString("EXP_PORT");
+                String mappedPort = rs.getString("MAPPED_PORT");
+                if (brokerName != null && expPort != null && mappedPort != null) {
+                    brokerMapping.put(brokerName.trim(), expPort.trim());
+                    portMapping.put(brokerName.trim(), mappedPort.trim());
+                }
+            }
+        }
+    }
+
+    private static void fetchBrokerOrderMappings(Connection con) throws SQLException {
+        brokerOrderMapping.clear();
+        String query = "SELECT BROKER_NAME, ORDER_NUMBER FROM EXP_BROKER_PORT_MAPPING";
+        try (Statement stmt = con.createStatement();
+             ResultSet rs = stmt.executeQuery(query)) {
+            while (rs.next()) {
+                String brokerName = rs.getString("BROKER_NAME");
+                int orderNumber = rs.getInt("ORDER_NUMBER");
+                if (brokerName != null) {
+                    brokerOrderMapping.put(brokerName.trim(), orderNumber);
+                }
+            }
+        }
+    }
+
+    private static void fetchBrokerIPMappings(Connection con, String currentEnvironment) throws SQLException {
+        // Cleared so a retry does not add every IP a second time.
+        brokerIPMapping.clear();
+        String query = "SELECT DISTINCT a.EXP_IP, a.BROKER_NAME FROM EXP_IP_BROKER_DETAILS a ORDER BY a.BROKER_NAME, a.EXP_IP";
+        try (Statement stmt = con.createStatement();
+             ResultSet rs = stmt.executeQuery(query)) {
+            while (rs.next()) {
+                String brokerName = rs.getString("BROKER_NAME");
+                String expIP = rs.getString("EXP_IP");
+                if (brokerName == null || expIP == null) continue;
+                brokerName = brokerName.trim();
+                expIP = expIP.trim();
+
+                boolean shouldInclude = false;
+                if ("PR".equals(currentEnvironment)) {
+                    shouldInclude = expIP.startsWith("10.188.24.") || expIP.startsWith("10.188.25.");
+                } else if ("DR".equals(currentEnvironment)) {
+                    shouldInclude = expIP.startsWith("10.177.40.") || expIP.startsWith("10.177.41.");
+                }
+                if (shouldInclude) {
+                    brokerIPMapping.computeIfAbsent(brokerName, k -> new ArrayList<>()).add(expIP);
+                }
+            }
+            for (List<String> ips : brokerIPMapping.values()) {
+                Collections.sort(ips, (ip1, ip2) -> {
+                    try {
+                        String[] parts1 = ip1.split("\\.");
+                        String[] parts2 = ip2.split("\\.");
+                        int lastOctet1 = Integer.parseInt(parts1[3]);
+                        int lastOctet2 = Integer.parseInt(parts2[3]);
+                        return Integer.compare(lastOctet1, lastOctet2);
+                    } catch (Exception e) {
+                        return ip1.compareTo(ip2);
+                    }
+                });
+            }
+        }
+    }
+
+    private static JSONObject fetchURLData() {
+        JSONObject urlData = new JSONObject();
+        HttpURLConnection conn = null;
+        BufferedReader reader = null;
+        try {
+            TrustManager[] trustAllCerts = new TrustManager[]{
+                    new X509TrustManager() {
+                        public X509Certificate[] getAcceptedIssuers() { return null; }
+                        public void checkClientTrusted(X509Certificate[] certs, String authType) {}
+                        public void checkServerTrusted(X509Certificate[] certs, String authType) {}
+                    }
+            };
+            SSLContext sc = SSLContext.getInstance("SSL");
+            sc.init(null, trustAllCerts, new java.security.SecureRandom());
+            HttpsURLConnection.setDefaultSSLSocketFactory(sc.getSocketFactory());
+            HostnameVerifier allHostsValid = (hostname, session) -> true;
+            HttpsURLConnection.setDefaultHostnameVerifier(allHostsValid);
+
+            URL url = new URL("https://10.191.171.12:5443/EIS/port_monitoring/real.json");
+            conn = (HttpURLConnection) url.openConnection();
+            conn.setRequestMethod("GET");
+            conn.setConnectTimeout(5000);
+            conn.setReadTimeout(5000);
+            conn.setRequestProperty("Accept", "application/json");
+            conn.setRequestProperty("User-Agent", "Mozilla/5.0");
+
+            int responseCode = conn.getResponseCode();
+            if (responseCode == 200) {
+                reader = new BufferedReader(new InputStreamReader(conn.getInputStream()));
+                StringBuilder response = new StringBuilder();
+                String line;
+                while ((line = reader.readLine()) != null) {
+                    response.append(line);
+                }
+                urlData = parseJsonWithDuplicates(response.toString());
+            }
+        } catch (Exception e) {
+            System.err.println(nowLabel() + " Failed to fetch URL data: " + e.getMessage());
+        } finally {
+            try { if (reader != null) reader.close(); } catch (Exception e) {}
+            if (conn != null) conn.disconnect();
+        }
+        return urlData;
+    }
+
+    private static JSONObject parseJsonWithDuplicates(String jsonString) {
+        JSONObject result = new JSONObject();
+        try {
+            result = new JSONObject(jsonString);
+            return result;
+        } catch (Exception e) {
+            try {
+                String content = jsonString.trim();
+                if (content.startsWith("{")) {
+                    content = content.substring(1, content.length() - 1);
+                }
+                List<String> pairs = new ArrayList<>();
+                int braceLevel = 0, bracketLevel = 0;
+                StringBuilder currentPair = new StringBuilder();
+                for (int i = 0; i < content.length(); i++) {
+                    char c = content.charAt(i);
+                    currentPair.append(c);
+                    if (c == '{') braceLevel++;
+                    if (c == '}') braceLevel--;
+                    if (c == '[') bracketLevel++;
+                    if (c == ']') bracketLevel--;
+                    if (c == ',' && braceLevel == 0 && bracketLevel == 0) {
+                        String pair = currentPair.substring(0, currentPair.length() - 1);
+                        pairs.add(pair);
+                        currentPair = new StringBuilder();
+                    }
+                }
+                if (currentPair.length() > 0) pairs.add(currentPair.toString());
+                for (String pair : pairs) {
+                    int colonIndex = pair.indexOf(':');
+                    if (colonIndex > 0) {
+                        String key = pair.substring(0, colonIndex).trim();
+                        String value = pair.substring(colonIndex + 1).trim();
+                        if (key.startsWith("\"") && key.endsWith("\"")) {
+                            key = key.substring(1, key.length() - 1);
+                        }
+                        if (value.startsWith("{")) {
+                            result.put(key, parseJsonWithDuplicates(value));
+                        } else if (value.startsWith("[")) {
+                            result.put(key, new JSONArray(value));
+                        } else if (value.startsWith("\"")) {
+                            result.put(key, value.substring(1, value.length() - 1));
+                        } else if (value.equals("true") || value.equals("false")) {
+                            result.put(key, Boolean.parseBoolean(value));
+                        } else if (value.equals("null")) {
+                            result.put(key, JSONObject.NULL);
+                        } else {
+                            try {
+                                if (value.contains(".")) {
+                                    result.put(key, Double.parseDouble(value));
+                                } else {
+                                    result.put(key, Long.parseLong(value));
+                                }
+                            } catch (NumberFormatException nfe) {
+                                result.put(key, value);
+                            }
+                        }
+                    }
+                }
+            } catch (Exception ex) {
+                System.err.println(nowLabel()
+                        + " Custom JSON parsing failed: " + ex.getMessage());
+            }
+        }
+        return result;
+    }
+
+    private static void detectIsolatedBrokers(JSONObject urlData) {
+        isolatedBrokers.clear();
+        if (urlData == null || urlData.length() == 0) return;
+        Iterator<String> serverKeys = urlData.keys();
+        while (serverKeys.hasNext()) {
+            String serverKey = serverKeys.next();
+            Object serverObj = urlData.opt(serverKey);
+            if (serverObj instanceof JSONObject) {
+                JSONObject serverData = (JSONObject) serverObj;
+                String ip = serverData.optString("ip", "");
+                if (ip.isEmpty()) continue;
+                Object brokerObj = serverData.opt("BROKER");
+                if (brokerObj instanceof JSONObject) {
+                    JSONObject brokerData = (JSONObject) brokerObj;
+                    if (!isolatedBrokers.containsKey(ip)) {
+                        isolatedBrokers.put(ip, new HashMap<>());
+                    }
+                    Iterator<String> brokerKeys = brokerData.keys();
+                    while (brokerKeys.hasNext()) {
+                        String brokerName = brokerKeys.next();
+                        Object brokerArrayObj = brokerData.opt(brokerName);
+                        if (brokerArrayObj instanceof JSONArray) {
+                            JSONArray brokerArray = (JSONArray) brokerArrayObj;
+                            if (brokerArray.length() >= 2) {
+                                int isolatedFlag = brokerArray.optInt(1, -1);
+                                boolean isIsolated = (isolatedFlag == 0);
+                                isolatedBrokers.get(ip).put(brokerName, isIsolated);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private static String generateCaseStatements() {
+        StringBuilder brokerCase = new StringBuilder("(\n CASE\n");
+        StringBuilder portCase = new StringBuilder("(\n CASE\n");
+
+        for (Map.Entry<String, String> entry : brokerMapping.entrySet()) {
+            String brokerNames = entry.getKey();
+            String expPorts = entry.getValue();
+            String mappedPort = portMapping.get(entry.getKey());
+
+            List<String> brokerList = parseCommaSeparatedValues(brokerNames);
+            List<String> portList = parseCommaSeparatedValues(expPorts);
+
+            if (brokerNames.contains("AADHAR")) {
+                brokerCase.append(" WHEN TRIM(BROKER_NAME) IN (").append(formatList(brokerList))
+                        .append(") OR TRIM(EXP_PORT) IN (").append(formatList(portList))
+                        .append(") THEN 'AADHAR_EXP'\n");
+                portCase.append(" WHEN TRIM(BROKER_NAME) IN (").append(formatList(brokerList))
+                        .append(") OR TRIM(EXP_PORT) IN (").append(formatList(portList)).append(") THEN '")
+                        .append(mappedPort).append("'\n");
+            } else {
+                brokerCase.append(" WHEN TRIM(BROKER_NAME) = '").append(brokerNames).append("' OR TRIM(EXP_PORT) = '")
+                        .append(expPorts).append("' THEN '").append(brokerNames).append("'\n");
+                portCase.append(" WHEN TRIM(BROKER_NAME) = '").append(brokerNames).append("' OR TRIM(EXP_PORT) = '")
+                        .append(expPorts).append("' THEN '").append(mappedPort).append("'\n");
+            }
+        }
+
+        brokerCase.append(" ELSE 'UNKNOWN_BROKER'\n END\n) AS broker,\n");
+        portCase.append(" ELSE 'UNKNOWN_PORT'\n END\n) AS port");
+        return brokerCase.toString() + portCase.toString();
+    }
+
+    private static String generateCaseStatements1() {
+        StringBuilder brokerCase = new StringBuilder("(\n CASE\n");
+        StringBuilder portCase = new StringBuilder("(\n CASE\n");
+
+        for (Map.Entry<String, String> entry : brokerMapping.entrySet()) {
+            String brokerNames = entry.getKey();
+            String expPorts = entry.getValue();
+            String mappedPort = portMapping.get(entry.getKey());
+
+            List<String> brokerList = parseCommaSeparatedValues(brokerNames);
+            List<String> portList = parseCommaSeparatedValues(expPorts);
+
+            if (brokerNames.contains("AADHAR")) {
+                brokerCase.append(" WHEN TRIM(BROKER_NAME) IN (").append(formatList(brokerList))
+                        .append(") OR TRIM(EXP_PORT) IN (").append(formatList(portList))
+                        .append(") THEN 'AADHAR_EXP'\n");
+                portCase.append(" WHEN TRIM(BROKER_NAME) IN (").append(formatList(brokerList))
+                        .append(") OR TRIM(EXP_PORT) IN (").append(formatList(portList)).append(") THEN '")
+                        .append(mappedPort).append("'\n");
+            } else {
+                brokerCase.append(" WHEN TRIM(BROKER_NAME) = '").append(brokerNames).append("' OR TRIM(EXP_PORT) = '")
+                        .append(expPorts).append("' THEN '").append(brokerNames).append("'\n");
+                portCase.append(" WHEN TRIM(BROKER_NAME) = '").append(brokerNames).append("' OR TRIM(EXP_PORT) = '")
+                        .append(expPorts).append("' THEN '").append(mappedPort).append("'\n");
+            }
+        }
+
+        brokerCase.append(" ELSE 'UNKNOWN_BROKER'\n END\n),\n");
+        portCase.append(" ELSE 'UNKNOWN_PORT'\n END\n)");
+        return brokerCase.toString() + portCase.toString();
+    }
+
+    private static String generateDynamicOrderByClause() {
+        StringBuilder orderByClause = new StringBuilder("CASE\n");
+        for (Map.Entry<String, Integer> entry : brokerOrderMapping.entrySet()) {
+            String brokerName = entry.getKey();
+            int orderNumber = entry.getValue();
+            if (brokerName == null) continue;
+            if (brokerName.contains("AADHAR")) orderNumber = 10;
+            String[] brokerNames = brokerName.split(",");
+            for (String broker : brokerNames) {
+                String trimmedBroker = broker.trim();
+                if (!trimmedBroker.isEmpty()) {
+                    String aliasName = broker.contains("AADHAR") ? "AADHAR_EXP" : trimmedBroker;
+                    orderByClause.append(" WHEN TRIM(broker) = '")
+                            .append(aliasName)
+                            .append("' THEN ")
+                            .append(orderNumber)
+                            .append("\n");
+                }
+            }
+        }
+        orderByClause.append(" ELSE 999\n");
+        orderByClause.append("END");
+        return orderByClause.toString();
+    }
+
+    private static List<String> parseCommaSeparatedValues(String input) {
+        if (input == null) return new ArrayList<>();
+        return Arrays.stream(input.split(","))
+                .map(String::trim)
+                .filter(s -> !s.isEmpty())
+                .collect(Collectors.toList());
+    }
+
+    private static String formatList(List<String> values) {
+        if (values.isEmpty()) return "";
+        return String.join(", ", values.stream().map(val -> "'" + val + "'").toArray(String[]::new));
+    }
+}
