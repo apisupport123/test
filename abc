@@ -1,848 +1,1714 @@
-package com.cron;
-
-import java.sql.*;
-import java.time.LocalDateTime;
-import java.time.format.DateTimeFormatter;
-import java.util.*;
-import java.util.Locale;
-import java.util.concurrent.*;
-import java.util.stream.Collectors;
-
-import com.jdbc.DBUtilityAuto;
-import org.json.JSONArray;
-import org.json.JSONObject;
-
-import javax.net.ssl.*;
-import java.io.BufferedReader;
-import java.io.InputStreamReader;
-import java.net.HttpURLConnection;
-import java.net.URL;
-import java.security.cert.X509Certificate;
-
-public class HourlyExpMonitoringCron {
-
-    private static final int QUERY_TIMEOUT_SECONDS = 1800;
-    private static final int FETCH_SIZE = 1000;
-    private static final int THREAD_POOL_SIZE = 1;
-    private static final int MAX_RETRIES = 2;
-    private static final long RETRY_DELAY_MS = 5000;
-
-    // ===== Slow-request threshold config =====
-    // A request is "slow" if its response time is more than SLOW_REQUEST_SEC.
-    // A server breaches when its slow-request count is more than SLOW_COUNT_THRESHOLD.
-    private static final int SLOW_REQUEST_SEC = 50;
-    // Server is BREACHED if even ONE request crossed SLOW_REQUEST_SEC (count > 0).
-    private static final int SLOW_COUNT_THRESHOLD = 0;
-    // Extra minutes to look ahead in ORCH_API_LOG, so requests that arrive near the
-    // end of the window still find their orch row.
-    private static final int ORCH_LOOKAHEAD_MIN = 10;
-
-    // Formatter used only for log labels. LocalDateTime has no zone,
-    // so pattern must NOT contain 'z'/'zzz'/'Z'/'VV'.
-    private static final DateTimeFormatter LOG_TIME_FMT =
-            DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss", Locale.ENGLISH);
-
-    // Mapping structures
-    private static Map<String, String> brokerMapping = new HashMap<>();
-    private static Map<String, String> portMapping = new HashMap<>();
-    private static Map<String, Integer> brokerOrderMapping = new HashMap<>();
-    private static Map<String, List<String>> brokerIPMapping = new HashMap<>();
-    private static Map<String, Map<String, Boolean>> isolatedBrokers = new HashMap<>();
-
-    // Cached flag status — read once, reused for the whole run
-    private static volatile String flagStatus = "DR";
-
-    private static String nowLabel() {
-        return "[" + LocalDateTime.now().format(LOG_TIME_FMT) + "]";
+<%@ page language="java" contentType="text/html; charset=UTF-8" pageEncoding="UTF-8"%>
+<%
+    // ---- AUTH GUARD (head se PEHLE) ----
+    String __role = (session != null) ? (String) session.getAttribute("role") : null;
+    if (__role == null || __role.trim().isEmpty()) {
+        response.sendRedirect(request.getContextPath() + "/login.action");
+        return;
+    }
+%>
+<%@page import="org.json.JSONObject"%>
+<%@page import="org.json.JSONArray"%>
+<%@page import="java.net.HttpURLConnection"%>
+<%@page import="java.net.URL"%>
+<%@page import="java.io.BufferedReader"%>
+<%@page import="java.io.InputStreamReader"%>
+<%@page import="java.io.StringWriter"%>
+<%@page import="java.io.PrintWriter"%>
+<%@page import="javax.net.ssl.*"%>
+<%@page import="java.security.cert.X509Certificate"%>
+<%@page import="java.util.regex.Pattern"%>
+<%@page import="java.util.regex.Matcher"%>
+<%@ page import="java.sql.*,java.time.LocalTime,java.time.LocalDate,java.util.Date"%>
+<%@ page import="javax.sql.*"%>
+<%@ page import="javax.naming.*"%>
+<%@ page import="java.util.*,java.util.stream.Collectors,java.time.LocalDate, java.time.format.DateTimeFormatter"%>
+<%@ page import="java.text.*"%>
+<%@page import="com.jdbc.DBUtilityAuto"%>
+<%
+    // ✅ Session check
+    if(session == null || session.getAttribute("role") == null) {
+        response.sendRedirect(request.getContextPath() + "/login.action");
+        return;
     }
 
-    private static String sec(long ms) {
-        return String.format(Locale.ENGLISH, "%.2f sec", ms / 1000.0);
-    }
+    // ✅ Cache headers
+    response.setHeader("Cache-Control", "no-cache, no-store, must-revalidate, private");
+    response.setHeader("Pragma", "no-cache");
+    response.setDateHeader("Expires", 0);
+    response.setHeader("Surrogate-Control", "no-store");
+    request.setAttribute("pageLoadTime", System.currentTimeMillis());
 
-    public static void main(String[] args) {
-        Calendar cal = Calendar.getInstance();
-        cal.set(Calendar.SECOND, 0);
-        cal.set(Calendar.MILLISECOND, 0);
-        int minute = cal.get(Calendar.MINUTE);
-        int roundedMinute = (minute / 10) * 10;
-        cal.set(Calendar.MINUTE, roundedMinute);
-        java.util.Date endTime = cal.getTime();
-        cal.add(Calendar.MINUTE, -60);
-        java.util.Date startTime = cal.getTime();
+    Timestamp startTs = null;
+    Timestamp endTs = null;
+    String runTimeDisplay = "No data";
+    String fromDateTime = "";
+    String toDateTime = "";
+    String flagStatus = "DR";
 
-        System.out.println(nowLabel()
-                + " Running EXP Monitoring Cron (10-min trigger, 60-min window): "
-                + LOG_TIME_FMT.format(toLocal(startTime)) + " to "
-                + LOG_TIME_FMT.format(toLocal(endTime)));
+    Map<String, String> brokerMapping = new HashMap<>();
+    Map<String, String> portMapping = new HashMap<>();
+    Map<String, Integer> brokerOrderMapping = new HashMap<>();
+    Map<String, List<String>> brokerIPMapping = new HashMap<>();
+    List<Map<String, Object>> brokerDataList = new ArrayList<>();
+    List<Map<String, String>> impactedServersList = new ArrayList<>();
+    List<Map<String, String>> isolatedServersList = new ArrayList<>();
+    Map<String, List<String>> criticalServersByBroker = new LinkedHashMap<>();
 
-        final String partition = getPartition(startTime);
-        System.out.println(nowLabel() + " Using partition: " + partition);
+    int totalBrokers = 0;
+    int criticalBrokers = 0;
+    int warningBrokers = 0;
+    int healthyBrokers = 0;
+    int isolatedBrokersCount = 0;
+    int totalServers = 0;
+    int impactedServers = 0;
+    int isolatedServers = 0;
 
-        ExecutorService executor = Executors.newFixedThreadPool(THREAD_POOL_SIZE);
+    // ---- Slow request (> threshold sec) data — only DISPLAY, status logic unchanged ----
+    int slowThresholdSec = 50;                                   // fallback; real value comes from SLOW_THRESHOLD column
+    boolean slowDataAvailable = true;                            // false if new columns not created yet
+    Map<String, Integer> slowCountMap = new HashMap<>();         // key: broker|ip -> slow request count
+    List<Map<String, String>> slowServersList = new ArrayList<>();
+    int slowServersCount = 0;
+    int slowBrokersCount = 0;
+    int totalSlowRequests = 0;
 
-        long batchStart = System.currentTimeMillis();
+    Connection reportConn = null;
+    try {
+        reportConn = DBUtilityAuto.getReportDBConnection();
 
-        Future<?> future = executor.submit(() -> {
-            String threadName = Thread.currentThread().getName();
-            System.out.println("[" + threadName + "] " + nowLabel()
-                    + " Starting EXP Monitoring");
-            int attempt = 1;
-            boolean success = false;
-            while (!success && attempt <= MAX_RETRIES) {
-                long queryStart = System.currentTimeMillis();
-                try {
-                    executeMonitoring(partition, startTime, endTime);
-                    success = true;
-                    long queryDuration = System.currentTimeMillis() - queryStart;
-                    System.out.println("[" + threadName + "] " + nowLabel()
-                            + " EXP Monitoring completed successfully in "
-                            + sec(queryDuration) + " (attempt " + attempt + ")");
-                } catch (Exception e) {
-                    long queryDuration = System.currentTimeMillis() - queryStart;
-                    System.err.println("[" + threadName + "] " + nowLabel()
-                            + " Attempt " + attempt + " failed after "
-                            + sec(queryDuration) + ": " + e.getMessage());
+        String fromParam = request.getParameter("fromDateTime");
+        String toParam = request.getParameter("toDateTime");
 
-                    if (isNonRetryable(e)) {
-                        System.err.println("[" + threadName + "] " + nowLabel()
-                                + " Non-retryable error; aborting retries.");
-                        e.printStackTrace();
-                        break;
-                    }
-
-                    if (attempt == MAX_RETRIES) {
-                        e.printStackTrace();
-                    } else {
-                        try {
-                            long delay = RETRY_DELAY_MS * attempt;
-                            System.out.println("[" + threadName + "] " + nowLabel()
-                                    + " Retrying after " + sec(delay));
-                            Thread.sleep(delay);
-                        } catch (InterruptedException ie) {
-                            Thread.currentThread().interrupt();
-                            break;
-                        }
-                    }
-                    attempt++;
-                }
-            }
-            if (!success) {
-                System.err.println("[" + threadName + "] " + nowLabel()
-                        + " EXP Monitoring failed after " + MAX_RETRIES + " attempts.");
-            }
-        });
-
-        executor.shutdown();
-        try {
-            if (!executor.awaitTermination(60, TimeUnit.MINUTES)) {
-                executor.shutdownNow();
-                System.err.println(nowLabel()
-                        + " Tasks did not finish within timeout");
-            }
-        } catch (InterruptedException e) {
-            executor.shutdownNow();
-            Thread.currentThread().interrupt();
-        }
-
-        long totalTime = System.currentTimeMillis() - batchStart;
-        System.out.println(nowLabel() + " EXP Monitoring completed in " + sec(totalTime));
-    }
-
-    private static LocalDateTime toLocal(java.util.Date d) {
-        return LocalDateTime.ofInstant(d.toInstant(), java.time.ZoneId.systemDefault());
-    }
-
-    private static boolean isNonRetryable(Throwable t) {
-        Throwable cause = t;
-        while (cause != null) {
-            if (cause instanceof SQLDataException) return true;
-            String msg = cause.getMessage();
-            if (msg != null) {
-                String m = msg.toUpperCase(Locale.ENGLISH);
-                if (m.contains("ORA-01861") || m.contains("ORA-01858")
-                        || m.contains("ORA-01843") || m.contains("ORA-01722")
-                        || m.contains("ORA-00904") || m.contains("ORA-00942")
-                        || m.contains("ORA-00933") || m.contains("ORA-00979")
-                        || m.contains("ORA-00918")) {
-                    return true;
-                }
-            }
-            cause = cause.getCause();
-        }
-        return false;
-    }
-
-    private static String getPartition(java.util.Date fromDate) {
-        Calendar cal = Calendar.getInstance();
-        cal.setTime(fromDate);
-        String[] months = {"JAN","FEB","MAR","APR","MAY","JUN",
-                "JUL","AUG","SEP","OCT","NOV","DEC"};
-        String month = months[cal.get(Calendar.MONTH)];
-        String year = String.valueOf(cal.get(Calendar.YEAR)).substring(2);
-        return month + "_" + year;
-    }
-
-    /**
-     * Response time in seconds between API_LOG request and the first ORCH_API_LOG
-     * request for the same URN. Uses EXTRACT on the interval, so minutes/hours are
-     * counted too (the TO_CHAR/SUBSTR(...,18) trick reads only the seconds part,
-     * so 1 min 2 sec would be read as 2 sec).
-     */
-    private static String responseSecondsExpr(String later, String earlier) {
-        String diff = "(" + later + " - " + earlier + ")";
-        return "(EXTRACT(DAY FROM " + diff + ") * 86400"
-                + " + EXTRACT(HOUR FROM " + diff + ") * 3600"
-                + " + EXTRACT(MINUTE FROM " + diff + ") * 60"
-                + " + EXTRACT(SECOND FROM " + diff + "))";
-    }
-
-    private static void executeMonitoring(String partition,
-                                          java.util.Date startTime,
-                                          java.util.Date endTime) throws Exception {
-        long methodStart = System.currentTimeMillis();
-        Connection reportConn = null;
-        Connection iibConn = null;
-        PreparedStatement ps = null;
-        ResultSet rs = null;
-        PreparedStatement insertBrokerStmt = null;
-        PreparedStatement insertImpactedStmt = null;
-        PreparedStatement deleteBrokerStmt = null;
-        PreparedStatement deleteImpactedStmt = null;
-
-        try {
-            // -------- connections --------
-            long connStart = System.currentTimeMillis();
-            reportConn = DBUtilityAuto.getReportDBConnection();
-            iibConn = DBUtilityAuto.getIIBDBConnection();
-            if (reportConn == null || iibConn == null) {
-                throw new SQLException("Could not get database connections");
-            }
-            reportConn.setAutoCommit(false);
-            iibConn.setAutoCommit(false);
-            System.out.println(nowLabel()
-                    + " Connections acquired in " + sec(System.currentTimeMillis() - connStart));
-
-            // -------- fetch flag once --------
+        if (fromParam == null || toParam == null || fromParam.isEmpty() || toParam.isEmpty()) {
+            String latestSql = "SELECT MAX(RUN_START) AS MAX_START FROM SYS_BROKER_HOURLY_STATS";
             try (Statement stmt = reportConn.createStatement();
-                 ResultSet rss = stmt.executeQuery("SELECT FLAG FROM connection_master")) {
-                if (rss.next()) {
-                    String f = rss.getString("FLAG");
-                    if (f != null && !f.trim().isEmpty()) {
-                        flagStatus = f.trim();
+                 ResultSet rs = stmt.executeQuery(latestSql)) {
+                if (rs.next()) {
+                    Timestamp maxStart = rs.getTimestamp("MAX_START");
+                    if (maxStart != null) {
+                        Calendar cal = Calendar.getInstance();
+                        cal.setTime(maxStart);
+                        cal.add(Calendar.HOUR_OF_DAY, 1);
+                        Timestamp maxEnd = new Timestamp(cal.getTimeInMillis());
+                        startTs = maxStart;
+                        endTs = maxEnd;
                     }
                 }
             }
-            System.out.println(nowLabel() + " Flag status: " + flagStatus);
-
-            // -------- fetch mappings --------
-            long mapStart = System.currentTimeMillis();
-            fetchBrokerPortMappings(reportConn);
-            fetchBrokerOrderMappings(reportConn);
-            fetchBrokerIPMappings(reportConn, flagStatus);
-            System.out.println(nowLabel()
-                    + " Mappings loaded in " + sec(System.currentTimeMillis() - mapStart));
-
-            // -------- fetch isolation data --------
-            long isoStart = System.currentTimeMillis();
-            JSONObject urlData = fetchURLData();
-            detectIsolatedBrokers(urlData);
-            System.out.println(nowLabel()
-                    + " Isolation data loaded in " + sec(System.currentTimeMillis() - isoStart));
-
-            // -------- build dynamic SQL --------
-            String caseStatements = generateCaseStatements();
-            String caseStatements1 = generateCaseStatements1();
-            String orderByBroker = generateDynamicOrderByClause();
-
-            Set<String> allIPs = new LinkedHashSet<>();
-            for (List<String> ips : brokerIPMapping.values()) {
-                allIPs.addAll(ips);
+            if (startTs == null) {
+                Calendar cal = Calendar.getInstance();
+                cal.set(Calendar.MINUTE, 0);
+                cal.set(Calendar.SECOND, 0);
+                cal.set(Calendar.MILLISECOND, 0);
+                endTs = new Timestamp(cal.getTimeInMillis());
+                cal.add(Calendar.HOUR_OF_DAY, -1);
+                startTs = new Timestamp(cal.getTimeInMillis());
             }
-            String IPs = "";
-            if (!allIPs.isEmpty()) {
-                IPs = String.join(",",
-                        allIPs.stream().map(ip -> "'" + ip + "'").toArray(String[]::new));
-            }
-
-            // Inner source: API_LOG rows + response time (API_LOG -> ORCH_API_LOG by URN).
-            // The join is done inside this sub-query so the CASE statements below can
-            // keep using unqualified BROKER_NAME / EXP_PORT / EXP_IP without ambiguity.
-            // ORCH side is reduced to one row per URN (first orch hit) so TOTAL_HITS
-            // is never inflated by multiple orch rows.
-            String sourceQuery =
-                    "SELECT a.BROKER_NAME, a.EXP_PORT, a.EXP_IP,\n" +
-                    "       " + responseSecondsExpr("o.FIRST_ORCH_TIME", "a.REQUEST_DATE_TIME") + " AS RESP_SEC\n" +
-                    "FROM eisapp.API_LOG PARTITION(" + partition + ") a\n" +
-                    "LEFT JOIN (\n" +
-                    "    SELECT URN, MIN(REQUEST_DATE_TIME) AS FIRST_ORCH_TIME\n" +
-                    "    FROM eisapp.ORCH_API_LOG\n" +
-                    "    WHERE REQUEST_DATE_TIME >= ? AND REQUEST_DATE_TIME < ?\n" +
-                    "    GROUP BY URN\n" +
-                    ") o ON o.URN = a.URN\n" +
-                    "WHERE a.API_NAME != 'AmlockScreeningAck_EXP'\n" +
-                    "  AND ((a.REQUEST_DATE_TIME >= ? AND a.REQUEST_DATE_TIME < ?)\n" +
-                    "       OR (a.REQUEST_DATE_TIME IS NULL AND a.CREATION_DATE_TIME >= ? AND a.CREATION_DATE_TIME < ?))";
-
-            String query = "SELECT /*+ PARALLEL(4) */ * FROM (\n" +
-                    "SELECT " + caseStatements + ",\n" +
-                    "TRIM(EXP_ip) AS ip,\n" +
-                    "COUNT(1) AS TOTAL_HITS,\n" +
-                    "SUM(CASE WHEN RESP_SEC > " + SLOW_REQUEST_SEC + " THEN 1 ELSE 0 END) AS ABOVE_5S\n" +
-                    "FROM (\n" + sourceQuery + "\n)\n" +
-                    "GROUP BY " + caseStatements1 + ", TRIM(EXP_ip))\n" +
-                    "PIVOT (SUM(TOTAL_HITS) AS TOTAL_HITS, SUM(ABOVE_5S) AS ABOVE_5S FOR ip IN (" + IPs + "))\n" +
-                    "ORDER BY \n" + orderByBroker;
-
-            System.out.println(nowLabel()
-                    + " Executing query: start=" + LOG_TIME_FMT.format(toLocal(startTime))
-                    + ", end=" + LOG_TIME_FMT.format(toLocal(endTime))
-                    + ", brokers=" + brokerMapping.size()
-                    + ", IPs=" + allIPs.size()
-                    + ", slowRule=>" + SLOW_REQUEST_SEC + "s, threshold=>" + SLOW_COUNT_THRESHOLD);
-
-            Timestamp startTs = new Timestamp(startTime.getTime());
-            Timestamp endTs = new Timestamp(endTime.getTime());
-            Timestamp orchEndTs = new Timestamp(endTime.getTime() + ORCH_LOOKAHEAD_MIN * 60_000L);
-
-            long execStart = System.currentTimeMillis();
-            ps = iibConn.prepareStatement(query);
-            ps.setTimestamp(1, startTs);    // orch window start
-            ps.setTimestamp(2, orchEndTs);  // orch window end (+ lookahead)
-            ps.setTimestamp(3, startTs);
-            ps.setTimestamp(4, endTs);
-            ps.setTimestamp(5, startTs);
-            ps.setTimestamp(6, endTs);
-            ps.setFetchSize(FETCH_SIZE);
-            ps.setQueryTimeout(QUERY_TIMEOUT_SECONDS);
-
-            rs = ps.executeQuery();
-            long execDurationMs = System.currentTimeMillis() - execStart;
-            double execDurationSec = execDurationMs / 1000.0;
-            System.out.println(nowLabel()
-                    + " Query executed in " + sec(execDurationMs));
-
-            // -------- delete old data for this window --------
-            long deleteStart = System.currentTimeMillis();
-            String deleteBrokerSQL = "DELETE FROM EXP_BROKER_HOURLY_STATS WHERE RUN_START = ? AND RUN_END = ?";
-            String deleteImpactedSQL = "DELETE FROM EXP_IMPACTED_SERVERS_HOURLY WHERE RUN_START = ? AND RUN_END = ?";
-            deleteBrokerStmt = reportConn.prepareStatement(deleteBrokerSQL);
-            deleteImpactedStmt = reportConn.prepareStatement(deleteImpactedSQL);
-            deleteBrokerStmt.setTimestamp(1, startTs);
-            deleteBrokerStmt.setTimestamp(2, endTs);
-            deleteImpactedStmt.setTimestamp(1, startTs);
-            deleteImpactedStmt.setTimestamp(2, endTs);
-            deleteBrokerStmt.executeUpdate();
-            deleteImpactedStmt.executeUpdate();
-            System.out.println(nowLabel()
-                    + " Deleted old window rows in " + sec(System.currentTimeMillis() - deleteStart));
-
-            // -------- prepare inserts --------
-            String insertBrokerSQL = "INSERT INTO EXP_BROKER_HOURLY_STATS " +
-                    "(RUN_START, RUN_END, BROKER, PORT, TOTAL_HITS, HEALTHY_SERVERS, WARNING_SERVERS, " +
-                    "CRITICAL_SERVERS, ISOLATED_SERVERS, TOTAL_SERVERS, STATUS, QUERY_DURATION_SEC, " +
-                    "ABOVE_5S_HITS, SLOW_BREACH_SERVERS, SLOW_THRESHOLD) " +
-                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
-            insertBrokerStmt = reportConn.prepareStatement(insertBrokerSQL);
-
-            String insertImpactedSQL = "INSERT INTO EXP_IMPACTED_SERVERS_HOURLY " +
-                    "(RUN_START, RUN_END, BROKER, IP, HITS, STATUS, " +
-                    "ABOVE_5S_COUNT, SLOW_THRESHOLD, SLOW_STATUS) " +
-                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)";
-            insertImpactedStmt = reportConn.prepareStatement(insertImpactedSQL);
-
-            // -------- process results --------
-            long procStart = System.currentTimeMillis();
-            int brokerCount = 0;
-            int impactedCount = 0;
-            int isolatedCountTotal = 0;
-            int slowBreachTotal = 0;
-
-            while (rs.next()) {
-                String broker = rs.getString("broker");
-                String port = rs.getString("PORT");
-                int totalHits = 0;
-                int brokerAbove5s = 0;
-                List<String> brokerSpecificIPs = brokerIPMapping.get(broker);
-                if (brokerSpecificIPs == null) brokerSpecificIPs = new ArrayList<>();
-
-                List<Map<String, String>> serverList = new ArrayList<>();
-                List<Integer> hitValues = new ArrayList<>();
-
-                for (String ip : brokerSpecificIPs) {
-                    Map<String, String> serverInfo = new HashMap<>();
-                    int hits = safeGetInt(rs, "'" + ip + "'_TOTAL_HITS");
-                    int above5s = safeGetInt(rs, "'" + ip + "'_ABOVE_5S");
-
-                    totalHits += hits;
-                    brokerAbove5s += above5s;
-                    serverInfo.put("ip", ip);
-                    serverInfo.put("hits", String.valueOf(hits));
-                    serverInfo.put("above5s", String.valueOf(above5s));
-                    String[] parts = ip.split("\\.");
-                    serverInfo.put("displayIP",
-                            (parts.length >= 4 ? parts[2] + "." + parts[3] : ip));
-                    serverList.add(serverInfo);
-                    hitValues.add(hits);
-                }
-
-                int sumHits = 0;
-                int validServerCount = 0;
-                for (Integer hit : hitValues) {
-                    if (hit > 0) { sumHits += hit; validServerCount++; }
-                }
-                double averageHits = (validServerCount != 0)
-                        ? (double) sumHits / validServerCount : 0;
-                double threshold = averageHits * 0.90;
-
-                int criticalCount = 0;
-                int warningCount = 0;
-                int isolatedCount = 0;
-                int healthyCount = 0;
-                int slowBreachCount = 0;
-
-                for (Map<String, String> server : serverList) {
-                    String ip = server.get("ip");
-                    int serverHit = Integer.parseInt(server.get("hits"));
-                    int serverAbove5s = Integer.parseInt(server.get("above5s"));
-                    String status;
-                    boolean isIsolated = false;
-                    if (isolatedBrokers.containsKey(ip)
-                            && isolatedBrokers.get(ip).containsKey(broker)) {
-                        isIsolated = isolatedBrokers.get(ip).get(broker);
-                    }
-
-                    if (isIsolated) {
-                        status = "isolated";
-                        isolatedCount++;
-                        impactedCount++;
-                    } else if (serverHit == 0) {
-                        status = "critical";
-                        criticalCount++;
-                        impactedCount++;
-                    } else if (serverHit < threshold) {
-                        status = "warning";
-                        warningCount++;
-                        impactedCount++;
-                    } else {
-                        status = "healthy";
-                        healthyCount++;
-                    }
-
-                    // ----- slow-request check: any request > 50 sec => BREACHED -----
-                    String slowStatus;
-                    if (serverAbove5s > SLOW_COUNT_THRESHOLD) {
-                        slowStatus = "BREACHED";
-                        slowBreachCount++;
-                        System.out.println(nowLabel() + " SLOW BREACH: broker=" + broker
-                                + ", ip=" + ip + ", above" + SLOW_REQUEST_SEC + "s="
-                                + serverAbove5s + " requests");
-                    } else {
-                        slowStatus = "OK";
-                    }
-
-                    // Insert row for every server (healthy / warning / critical / isolated)
-                    insertImpactedStmt.setTimestamp(1, startTs);
-                    insertImpactedStmt.setTimestamp(2, endTs);
-                    insertImpactedStmt.setString(3, broker);
-                    insertImpactedStmt.setString(4, ip);
-                    insertImpactedStmt.setInt(5, serverHit);
-                    insertImpactedStmt.setString(6, status);
-                    insertImpactedStmt.setInt(7, serverAbove5s);
-                    insertImpactedStmt.setInt(8, SLOW_REQUEST_SEC);   // threshold in seconds (50)
-                    insertImpactedStmt.setString(9, slowStatus);
-                    insertImpactedStmt.addBatch();
-                }
-                isolatedCountTotal += isolatedCount;
-                slowBreachTotal += slowBreachCount;
-
-                String brokerStatus;
-                if (isolatedCount > 0) brokerStatus = "isolated";
-                else if (criticalCount > 0) brokerStatus = "critical";
-                else if (warningCount > 0) brokerStatus = "warning";
-                else brokerStatus = "healthy";
-
-                insertBrokerStmt.setTimestamp(1, startTs);
-                insertBrokerStmt.setTimestamp(2, endTs);
-                insertBrokerStmt.setString(3, broker);
-                insertBrokerStmt.setString(4, port);
-                insertBrokerStmt.setInt(5, totalHits);
-                insertBrokerStmt.setInt(6, healthyCount);
-                insertBrokerStmt.setInt(7, warningCount);
-                insertBrokerStmt.setInt(8, criticalCount);
-                insertBrokerStmt.setInt(9, isolatedCount);
-                insertBrokerStmt.setInt(10, serverList.size());
-                insertBrokerStmt.setString(11, brokerStatus);
-                insertBrokerStmt.setDouble(12, execDurationSec);
-                insertBrokerStmt.setInt(13, brokerAbove5s);
-                insertBrokerStmt.setInt(14, slowBreachCount);
-                insertBrokerStmt.setInt(15, SLOW_REQUEST_SEC);     // threshold in seconds (50)
-                insertBrokerStmt.addBatch();
-                brokerCount++;
-            }
-
-            insertBrokerStmt.executeBatch();
-            insertImpactedStmt.executeBatch();
-            reportConn.commit();
-
-            System.out.println(nowLabel()
-                    + " Processing done in " + sec(System.currentTimeMillis() - procStart)
-                    + " (brokers=" + brokerCount
-                    + ", impacted=" + impactedCount
-                    + ", isolated=" + isolatedCountTotal
-                    + ", slowBreaches=" + slowBreachTotal + ")");
-
-            long totalDuration = System.currentTimeMillis() - methodStart;
-            System.out.println(nowLabel()
-                    + " EXP Monitoring inserted " + brokerCount
-                    + " brokers and " + impactedCount
-                    + " impacted servers. Total time: " + sec(totalDuration));
-
-        } catch (SQLException e) {
-            if (reportConn != null) { try { reportConn.rollback(); } catch (SQLException ex) {} }
-            throw e;
-        } catch (Exception e) {
-            if (reportConn != null) { try { reportConn.rollback(); } catch (SQLException ex) {} }
-            throw e;
-        } finally {
-            try { if (rs != null) rs.close(); } catch (SQLException e) {}
-            try { if (ps != null) ps.close(); } catch (SQLException e) {}
-            try { if (insertBrokerStmt != null) insertBrokerStmt.close(); } catch (SQLException e) {}
-            try { if (insertImpactedStmt != null) insertImpactedStmt.close(); } catch (SQLException e) {}
-            try { if (deleteBrokerStmt != null) deleteBrokerStmt.close(); } catch (SQLException e) {}
-            try { if (deleteImpactedStmt != null) deleteImpactedStmt.close(); } catch (SQLException e) {}
-            if (reportConn != null) { try { reportConn.setAutoCommit(true); reportConn.close(); } catch (SQLException e) {} }
-            if (iibConn != null) { try { iibConn.setAutoCommit(true); iibConn.close(); } catch (SQLException e) {} }
+        } else {
+            SimpleDateFormat isoFmt = new SimpleDateFormat("yyyy-MM-dd'T'HH:mm");
+            java.util.Date startDate = isoFmt.parse(fromParam);
+            java.util.Date endDate = isoFmt.parse(toParam);
+            startTs = new Timestamp(startDate.getTime());
+            endTs = new Timestamp(endDate.getTime());
         }
-    }
 
-    private static int safeGetInt(ResultSet rs, String columnName) {
-        try {
-            return rs.getInt(columnName);
-        } catch (SQLException e) {
-            return 0;
-        }
-    }
+        SimpleDateFormat displayFmt = new SimpleDateFormat("dd-MM-yyyy HH:mm");
+        runTimeDisplay = displayFmt.format(new Date(startTs.getTime())) + " to " + displayFmt.format(new Date(endTs.getTime()));
+        SimpleDateFormat inputFmt = new SimpleDateFormat("yyyy-MM-dd'T'HH:mm");
+        fromDateTime = inputFmt.format(new Date(startTs.getTime()));
+        toDateTime = inputFmt.format(new Date(endTs.getTime()));
 
-    // ========== Helper methods ==========
-    private static void fetchBrokerPortMappings(Connection con) throws SQLException {
-        brokerMapping.clear();
-        portMapping.clear();
-        String query = "SELECT BROKER_NAME, EXP_PORT, MAPPED_PORT FROM EXP_BROKER_PORT_MAPPING";
-        try (Statement stmt = con.createStatement();
-             ResultSet rs = stmt.executeQuery(query)) {
+        // SYS broker-port mapping
+        String mappingQuery = "SELECT BROKER_NAME, SYS_PORT, MAPPED_PORT FROM SYS_BROKER_PORT_MAPPING";
+        try (Statement stmt = reportConn.createStatement();
+             ResultSet rs = stmt.executeQuery(mappingQuery)) {
             while (rs.next()) {
-                String brokerName = rs.getString("BROKER_NAME");
-                String expPort = rs.getString("EXP_PORT");
+                String broker = rs.getString("BROKER_NAME");
+                String sysPort = rs.getString("SYS_PORT");
                 String mappedPort = rs.getString("MAPPED_PORT");
-                if (brokerName != null && expPort != null && mappedPort != null) {
-                    brokerMapping.put(brokerName.trim(), expPort.trim());
-                    portMapping.put(brokerName.trim(), mappedPort.trim());
+                if (broker != null && sysPort != null && mappedPort != null) {
+                    brokerMapping.put(broker.trim(), sysPort.trim());
+                    portMapping.put(broker.trim(), mappedPort.trim());
                 }
             }
         }
-    }
 
-    private static void fetchBrokerOrderMappings(Connection con) throws SQLException {
-        brokerOrderMapping.clear();
-        String query = "SELECT BROKER_NAME, ORDER_NUMBER FROM EXP_BROKER_PORT_MAPPING";
-        try (Statement stmt = con.createStatement();
-             ResultSet rs = stmt.executeQuery(query)) {
+        String orderQuery = "SELECT BROKER_NAME, ORDER_NUMBER FROM SYS_BROKER_PORT_MAPPING";
+        try (Statement stmt = reportConn.createStatement();
+             ResultSet rs = stmt.executeQuery(orderQuery)) {
             while (rs.next()) {
-                String brokerName = rs.getString("BROKER_NAME");
-                int orderNumber = rs.getInt("ORDER_NUMBER");
-                if (brokerName != null) {
-                    brokerOrderMapping.put(brokerName.trim(), orderNumber);
-                }
+                String broker = rs.getString("BROKER_NAME");
+                int order = rs.getInt("ORDER_NUMBER");
+                if (broker != null) brokerOrderMapping.put(broker.trim(), order);
             }
         }
-    }
 
-    private static void fetchBrokerIPMappings(Connection con, String currentEnvironment) throws SQLException {
-        // Cleared so a retry does not add every IP a second time.
-        brokerIPMapping.clear();
-        String query = "SELECT DISTINCT a.EXP_IP, a.BROKER_NAME FROM EXP_IP_BROKER_DETAILS a ORDER BY a.BROKER_NAME, a.EXP_IP";
-        try (Statement stmt = con.createStatement();
-             ResultSet rs = stmt.executeQuery(query)) {
+        try (Statement stmt = reportConn.createStatement();
+             ResultSet rs = stmt.executeQuery("SELECT FLAG FROM connection_master")) {
+            if (rs.next()) {
+                flagStatus = rs.getString("FLAG");
+                if (flagStatus == null) flagStatus = "DR";
+            }
+        }
+
+        String ipQuery = "SELECT DISTINCT a.SYS_IP, a.SYS_BROKER_NAME FROM SYS_IP_BROKER_DETAILS a ORDER BY a.SYS_BROKER_NAME, a.SYS_IP";
+        try (Statement stmt = reportConn.createStatement();
+             ResultSet rs = stmt.executeQuery(ipQuery)) {
             while (rs.next()) {
-                String brokerName = rs.getString("BROKER_NAME");
-                String expIP = rs.getString("EXP_IP");
-                if (brokerName == null || expIP == null) continue;
-                brokerName = brokerName.trim();
-                expIP = expIP.trim();
-
-                boolean shouldInclude = false;
-                if ("PR".equals(currentEnvironment)) {
-                    shouldInclude = expIP.startsWith("10.188.24.") || expIP.startsWith("10.188.25.");
-                } else if ("DR".equals(currentEnvironment)) {
-                    shouldInclude = expIP.startsWith("10.177.40.") || expIP.startsWith("10.177.41.");
+                String broker = rs.getString("SYS_BROKER_NAME");
+                String ip = rs.getString("SYS_IP");
+                if (broker == null || ip == null) continue;
+                broker = broker.trim(); ip = ip.trim();
+                boolean include = false;
+                if ("PR".equals(flagStatus)) {
+                    include = ip.startsWith("10.188.24.") || ip.startsWith("10.188.25.");
+                } else if ("DR".equals(flagStatus)) {
+                    include = ip.startsWith("10.177.40.") || ip.startsWith("10.177.41.");
                 }
-                if (shouldInclude) {
-                    brokerIPMapping.computeIfAbsent(brokerName, k -> new ArrayList<>()).add(expIP);
-                }
+                if (include) brokerIPMapping.computeIfAbsent(broker, k -> new ArrayList<>()).add(ip);
             }
             for (List<String> ips : brokerIPMapping.values()) {
                 Collections.sort(ips, (ip1, ip2) -> {
                     try {
-                        String[] parts1 = ip1.split("\\.");
-                        String[] parts2 = ip2.split("\\.");
-                        int lastOctet1 = Integer.parseInt(parts1[3]);
-                        int lastOctet2 = Integer.parseInt(parts2[3]);
-                        return Integer.compare(lastOctet1, lastOctet2);
-                    } catch (Exception e) {
-                        return ip1.compareTo(ip2);
-                    }
+                        return Integer.compare(Integer.parseInt(ip1.split("\\.")[3]), Integer.parseInt(ip2.split("\\.")[3]));
+                    } catch (Exception e) { return ip1.compareTo(ip2); }
                 });
             }
         }
-    }
 
-    private static JSONObject fetchURLData() {
-        JSONObject urlData = new JSONObject();
-        HttpURLConnection conn = null;
-        BufferedReader reader = null;
-        try {
-            TrustManager[] trustAllCerts = new TrustManager[]{
-                    new X509TrustManager() {
-                        public X509Certificate[] getAcceptedIssuers() { return null; }
-                        public void checkClientTrusted(X509Certificate[] certs, String authType) {}
-                        public void checkServerTrusted(X509Certificate[] certs, String authType) {}
-                    }
-            };
-            SSLContext sc = SSLContext.getInstance("SSL");
-            sc.init(null, trustAllCerts, new java.security.SecureRandom());
-            HttpsURLConnection.setDefaultSSLSocketFactory(sc.getSocketFactory());
-            HostnameVerifier allHostsValid = (hostname, session) -> true;
-            HttpsURLConnection.setDefaultHostnameVerifier(allHostsValid);
+        brokerDataList.clear();
+        String brokerStatsSQL = "SELECT BROKER, PORT, TOTAL_HITS, HEALTHY_SERVERS, WARNING_SERVERS, " +
+                "CRITICAL_SERVERS, ISOLATED_SERVERS, TOTAL_SERVERS, STATUS " +
+                "FROM SYS_BROKER_HOURLY_STATS WHERE RUN_START = ? AND RUN_END = ?";
+        try (PreparedStatement ps = reportConn.prepareStatement(brokerStatsSQL)) {
+            ps.setTimestamp(1, startTs);
+            ps.setTimestamp(2, endTs);
+            try (ResultSet rs = ps.executeQuery()) {
+                while (rs.next()) {
+                    Map<String, Object> brokerData = new HashMap<>();
+                    String broker = rs.getString("BROKER");
+                    String port = rs.getString("PORT");
+                    int totalHits = rs.getInt("TOTAL_HITS");
+                    int healthy = rs.getInt("HEALTHY_SERVERS");
+                    int warning = rs.getInt("WARNING_SERVERS");
+                    int critical = rs.getInt("CRITICAL_SERVERS");
+                    int isolated = rs.getInt("ISOLATED_SERVERS");
+                    int totalServersRow = rs.getInt("TOTAL_SERVERS");
+                    String status = rs.getString("STATUS");
 
-            URL url = new URL("https://10.191.171.12:5443/EIS/port_monitoring/real.json");
-            conn = (HttpURLConnection) url.openConnection();
-            conn.setRequestMethod("GET");
-            conn.setConnectTimeout(5000);
-            conn.setReadTimeout(5000);
-            conn.setRequestProperty("Accept", "application/json");
-            conn.setRequestProperty("User-Agent", "Mozilla/5.0");
-
-            int responseCode = conn.getResponseCode();
-            if (responseCode == 200) {
-                reader = new BufferedReader(new InputStreamReader(conn.getInputStream()));
-                StringBuilder response = new StringBuilder();
-                String line;
-                while ((line = reader.readLine()) != null) {
-                    response.append(line);
+                    List<String> ipList = brokerIPMapping.getOrDefault(broker, new ArrayList<>());
+                    brokerData.put("broker", broker);
+                    brokerData.put("port", port);
+                    brokerData.put("totalHits", totalHits);
+                    brokerData.put("brokerStatus", status);
+                    brokerData.put("healthyCount", healthy);
+                    brokerData.put("warningCount", warning);
+                    brokerData.put("criticalCount", critical);
+                    brokerData.put("isolatedCount", isolated);
+                    brokerData.put("serverCount", totalServersRow);
+                    brokerData.put("ipList", ipList);
+                    brokerDataList.add(brokerData);
                 }
-                urlData = parseJsonWithDuplicates(response.toString());
             }
-        } catch (Exception e) {
-            System.err.println(nowLabel() + " Failed to fetch URL data: " + e.getMessage());
-        } finally {
-            try { if (reader != null) reader.close(); } catch (Exception e) {}
-            if (conn != null) conn.disconnect();
         }
-        return urlData;
-    }
 
-    private static JSONObject parseJsonWithDuplicates(String jsonString) {
-        JSONObject result = new JSONObject();
-        try {
-            result = new JSONObject(jsonString);
-            return result;
-        } catch (Exception e) {
-            try {
-                String content = jsonString.trim();
-                if (content.startsWith("{")) {
-                    content = content.substring(1, content.length() - 1);
-                }
-                List<String> pairs = new ArrayList<>();
-                int braceLevel = 0, bracketLevel = 0;
-                StringBuilder currentPair = new StringBuilder();
-                for (int i = 0; i < content.length(); i++) {
-                    char c = content.charAt(i);
-                    currentPair.append(c);
-                    if (c == '{') braceLevel++;
-                    if (c == '}') braceLevel--;
-                    if (c == '[') bracketLevel++;
-                    if (c == ']') bracketLevel--;
-                    if (c == ',' && braceLevel == 0 && bracketLevel == 0) {
-                        String pair = currentPair.substring(0, currentPair.length() - 1);
-                        pairs.add(pair);
-                        currentPair = new StringBuilder();
+        impactedServersList.clear();
+        isolatedServersList.clear();
+        criticalServersByBroker.clear();
+        Map<String, Map<String, String>> allServerStats = new HashMap<>();
+
+        String impactedSQL = "SELECT BROKER, IP, HITS, STATUS FROM SYS_IMPACTED_SERVERS_HOURLY " +
+                "WHERE RUN_START = ? AND RUN_END = ? ORDER BY STATUS, BROKER";
+        try (PreparedStatement ps = reportConn.prepareStatement(impactedSQL)) {
+            ps.setTimestamp(1, startTs);
+            ps.setTimestamp(2, endTs);
+            try (ResultSet rs = ps.executeQuery()) {
+                while (rs.next()) {
+                    String broker = rs.getString("BROKER");
+                    String ip = rs.getString("IP");
+                    int hits = rs.getInt("HITS");
+                    String status = rs.getString("STATUS");
+
+                    String key = broker + "|" + ip;
+                    Map<String, String> stats = new HashMap<>();
+                    stats.put("hits", String.valueOf(hits));
+                    stats.put("status", status);
+                    allServerStats.put(key, stats);
+
+                    Map<String, String> server = new HashMap<>();
+                    server.put("broker", broker);
+                    server.put("ip", ip);
+                    server.put("displayIP", ip.split("\\.")[2] + "." + ip.split("\\.")[3]);
+                    server.put("hits", String.valueOf(hits));
+                    server.put("status", status);
+
+                    if ("isolated".equals(status)) {
+                        isolatedServersList.add(server);
+                    } else if ("critical".equals(status) || "warning".equals(status)) {
+                        impactedServersList.add(server);
+                        if ("critical".equals(status)) {
+                            criticalServersByBroker.computeIfAbsent(broker, k -> new ArrayList<>()).add(server.get("displayIP"));
+                        }
                     }
                 }
-                if (currentPair.length() > 0) pairs.add(currentPair.toString());
-                for (String pair : pairs) {
-                    int colonIndex = pair.indexOf(':');
-                    if (colonIndex > 0) {
-                        String key = pair.substring(0, colonIndex).trim();
-                        String value = pair.substring(colonIndex + 1).trim();
-                        if (key.startsWith("\"") && key.endsWith("\"")) {
-                            key = key.substring(1, key.length() - 1);
-                        }
-                        if (value.startsWith("{")) {
-                            result.put(key, parseJsonWithDuplicates(value));
-                        } else if (value.startsWith("[")) {
-                            result.put(key, new JSONArray(value));
-                        } else if (value.startsWith("\"")) {
-                            result.put(key, value.substring(1, value.length() - 1));
-                        } else if (value.equals("true") || value.equals("false")) {
-                            result.put(key, Boolean.parseBoolean(value));
-                        } else if (value.equals("null")) {
-                            result.put(key, JSONObject.NULL);
-                        } else {
-                            try {
-                                if (value.contains(".")) {
-                                    result.put(key, Double.parseDouble(value));
-                                } else {
-                                    result.put(key, Long.parseLong(value));
+            }
+        }
+
+        // ---- Slow servers (requests > threshold sec). Separate query + own try/catch:
+        //      if the new columns are not there yet, the rest of the page still works. ----
+        String slowSQL = "SELECT BROKER, IP, ABOVE_5S_COUNT, SLOW_THRESHOLD FROM SYS_IMPACTED_SERVERS_HOURLY " +
+                "WHERE RUN_START = ? AND RUN_END = ? AND ABOVE_5S_COUNT > 0 ORDER BY ABOVE_5S_COUNT DESC";
+        try (PreparedStatement ps = reportConn.prepareStatement(slowSQL)) {
+            ps.setTimestamp(1, startTs);
+            ps.setTimestamp(2, endTs);
+            try (ResultSet rs = ps.executeQuery()) {
+                Set<String> slowBrokerSet = new HashSet<>();
+                while (rs.next()) {
+                    String broker = rs.getString("BROKER");
+                    String ip = rs.getString("IP");
+                    int slowCount = rs.getInt("ABOVE_5S_COUNT");
+                    int thr = rs.getInt("SLOW_THRESHOLD");
+                    if (!rs.wasNull() && thr > 0) slowThresholdSec = thr;
+                    if (broker == null || ip == null) continue;
+
+                    slowCountMap.put(broker + "|" + ip, slowCount);
+                    slowBrokerSet.add(broker);
+                    totalSlowRequests += slowCount;
+
+                    String[] p = ip.split("\\.");
+                    Map<String, String> s = new HashMap<>();
+                    s.put("broker", broker);
+                    s.put("ip", ip);
+                    s.put("displayIP", p.length >= 4 ? p[2] + "." + p[3] : ip);
+                    s.put("slow", String.valueOf(slowCount));
+                    slowServersList.add(s);
+                }
+                slowServersCount = slowServersList.size();
+                slowBrokersCount = slowBrokerSet.size();
+            }
+        } catch (SQLException se) {
+            slowDataAvailable = false;
+            System.err.println("[SYS JSP] Slow-request columns not available: " + se.getMessage());
+        }
+
+        for (Map<String, Object> brokerData : brokerDataList) {
+            String broker = (String) brokerData.get("broker");
+            List<String> ipList = (List<String>) brokerData.get("ipList");
+            List<Map<String, String>> serverList = new ArrayList<>();
+            int brokerSlowServers = 0;
+            int brokerSlowRequests = 0;
+            for (String ip : ipList) {
+                String key = broker + "|" + ip;
+                Map<String, String> stats = allServerStats.get(key);
+                String status = "healthy";
+                String hits = "0";
+                if (stats != null) {
+                    status = stats.get("status");
+                    hits = stats.get("hits");
+                }
+                Map<String, String> serverInfo = new HashMap<>();
+                serverInfo.put("ip", ip);
+                serverInfo.put("displayIP", ip.split("\\.")[2] + "." + ip.split("\\.")[3]);
+                serverInfo.put("status", status);
+                serverInfo.put("hits", hits);
+                int slow = slowCountMap.getOrDefault(key, 0);
+                serverInfo.put("slow", String.valueOf(slow));
+                if (slow > 0) { brokerSlowServers++; brokerSlowRequests += slow; }
+                serverList.add(serverInfo);
+            }
+            brokerData.put("serverList", serverList);
+            brokerData.put("slowServers", brokerSlowServers);
+            brokerData.put("slowRequests", brokerSlowRequests);
+        }
+
+        brokerDataList.sort((a, b) -> {
+            String statusA = (String) a.get("brokerStatus");
+            String statusB = (String) b.get("brokerStatus");
+            int priorityA = statusA.equals("isolated") ? 0 : statusA.equals("critical") ? 1 : statusA.equals("warning") ? 2 : 3;
+            int priorityB = statusB.equals("isolated") ? 0 : statusB.equals("critical") ? 1 : statusB.equals("warning") ? 2 : 3;
+            if (priorityA != priorityB) return Integer.compare(priorityA, priorityB);
+            int hitsA = (Integer) a.get("totalHits");
+            int hitsB = (Integer) b.get("totalHits");
+            return Integer.compare(hitsB, hitsA);
+        });
+
+        totalBrokers = brokerDataList.size();
+        criticalBrokers = 0; warningBrokers = 0; healthyBrokers = 0; isolatedBrokersCount = 0;
+        impactedServers = impactedServersList.size();
+        isolatedServers = isolatedServersList.size();
+
+        Set<String> uniqueIPs = new HashSet<>();
+        for (List<String> ips : brokerIPMapping.values()) uniqueIPs.addAll(ips);
+        totalServers = uniqueIPs.size();
+
+        for (Map<String, Object> bd : brokerDataList) {
+            String status = (String) bd.get("brokerStatus");
+            if ("critical".equals(status)) criticalBrokers++;
+            else if ("warning".equals(status)) warningBrokers++;
+            else if ("isolated".equals(status)) isolatedBrokersCount++;
+            else if ("healthy".equals(status)) healthyBrokers++;
+        }
+
+    } catch (Exception e) {
+        e.printStackTrace();
+    } finally {
+        if (reportConn != null) try { reportConn.close(); } catch (SQLException e) {}
+    }
+%>
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate">
+    <meta http-equiv="Pragma" content="no-cache">
+    <meta http-equiv="Expires" content="0">
+    <title>SYS Server Broker Monitoring</title>
+    <meta http-equiv="refresh" content="600">
+    <link rel='stylesheet' href='<%=request.getContextPath()%>/css/bootstrap-expsys.css'>
+    <link rel='stylesheet' href='<%=request.getContextPath()%>/css/dataTables.bootstrap4.min-expsys.css'>
+    <link rel='stylesheet' href='<%=request.getContextPath()%>/css/buttons.bootstrap4.min-expsys.css'>
+    <link rel="stylesheet" href="<%=request.getContextPath()%>/css/expsys-css2.css">
+    <link rel="stylesheet" href="<%=request.getContextPath()%>/css/expsys-all.min.css">
+    <style>
+        /* ✅ Font Awesome regular fix — alag CSS se aa raha hai, isliye map karo */
+        @font-face {
+            font-family: "Font Awesome 6 Free";
+            font-style: normal;
+            font-weight: 400;
+            font-display: block;
+            src: url("<%=request.getContextPath()%>/css/webfonts/fa-regular-400.woff2") format("woff2"),
+                 url("<%=request.getContextPath()%>/css/webfonts/fa-regular-400.ttf") format("truetype");
+        }
+
+        :root, [data-theme="light"] {
+            --primary: #F86F03;
+            --primary-dark: #E85D00;
+            --primary-light: #FFA41B;
+            --success: #10b981;
+            --warning: #f59e0b;
+            --danger: #ef4444;
+            --isolated: #8b5cf6;
+            --info: #0ea5e9;
+            --slow: #db2777;
+            --slow-soft: rgba(219, 39, 119, 0.12);
+
+            --bg-body: transparent;
+            --bg-card: #ffffff;
+            --bg-elevated: #f8fafc;
+            --bg-hover: #f1f5f9;
+            --bg-header: #ffffff;
+            --bg-footer: #f8fafc;
+
+            --text-primary: #0f172a;
+            --text-secondary: #334155;
+            --text-muted: #64748b;
+            --text-faint: #94a3b8;
+
+            --border: #e2e8f0;
+            --border-strong: #cbd5e1;
+
+            --shadow-sm: 0 1px 3px 0 rgba(15, 23, 42, 0.08), 0 1px 2px -1px rgba(15, 23, 42, 0.04);
+            --shadow-md: 0 4px 12px -2px rgba(15, 23, 42, 0.12), 0 2px 6px -2px rgba(15, 23, 42, 0.06);
+            --shadow-lg: 0 12px 28px -6px rgba(15, 23, 42, 0.16), 0 4px 12px -4px rgba(15, 23, 42, 0.08);
+
+            --scrollbar-track: #f1f5f9;
+            --scrollbar-thumb: #cbd5e1;
+        }
+
+        [data-theme="dark"] {
+            --primary: #FF9A3D;
+            --primary-dark: #F86F03;
+            --primary-light: #FFA41B;
+            --success: #34d399;
+            --warning: #fbbf24;
+            --danger: #f87171;
+            --isolated: #a78bfa;
+            --info: #38bdf8;
+            --slow: #f472b6;
+            --slow-soft: rgba(244, 114, 182, 0.16);
+
+            --bg-body: transparent;
+            --bg-card: #1e293b;
+            --bg-elevated: #293548;
+            --bg-hover: #334155;
+            --bg-header: #1a2332;
+            --bg-footer: #172032;
+
+            --text-primary: #f1f5f9;
+            --text-secondary: #cbd5e1;
+            --text-muted: #94a3b8;
+            --text-faint: #64748b;
+
+            --border: #334155;
+            --border-strong: #475569;
+
+            --shadow-sm: 0 1px 3px 0 rgba(0, 0, 0, 0.4), 0 1px 2px -1px rgba(0, 0, 0, 0.3);
+            --shadow-md: 0 4px 12px -2px rgba(0, 0, 0, 0.5), 0 2px 6px -2px rgba(0, 0, 0, 0.3);
+            --shadow-lg: 0 12px 28px -6px rgba(0, 0, 0, 0.6), 0 4px 12px -4px rgba(0, 0, 0, 0.4);
+
+            --scrollbar-track: #1e293b;
+            --scrollbar-thumb: #475569;
+        }
+
+        * { margin: 0; padding: 0; box-sizing: border-box; }
+
+        html, body {
+            font-family: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+            background: var(--bg);
+            color: var(--text-primary);
+            line-height: 1.4;
+            font-size: 17px;
+            overflow-x: hidden;
+            width: 100%;
+            transition: background 0.3s ease, color 0.3s ease;
+        }
+
+        .sys-content {
+            padding: 20px 24px 40px;
+            max-width: 100%;
+            width: 100%;
+        }
+
+        /* TOPBAR */
+        .topbar {
+            background: var(--bg-header);
+            border: 1px solid var(--border);
+            border-radius: 14px;
+            padding: 0.7rem 1.25rem;
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 1rem;
+            flex-wrap: wrap;
+            box-shadow: var(--shadow-sm);
+            margin-bottom: 16px;
+        }
+        .brand { display: flex; align-items: center; gap: 0.7rem; flex-shrink: 0; }
+        .brand-logo {
+            width: 38px; height: 38px; border-radius: 10px;
+            background: linear-gradient(135deg, var(--primary) 0%, var(--primary-light) 100%);
+            color: white;
+            display: flex; align-items: center; justify-content: center;
+            font-size: 1rem;
+            box-shadow: 0 4px 12px rgba(248, 111, 3, 0.35);
+        }
+        .brand-title { font-size: 1.15rem; font-weight: 800; color: var(--text-primary); letter-spacing: -0.02em; line-height: 1.1; }
+        .brand-sub { font-size: 0.78rem; color: var(--text-muted); font-weight: 500; margin-top: 2px; }
+
+        .topbar-center { display: flex; align-items: center; gap: 0.55rem; flex: 1; justify-content: center; min-width: 0; flex-wrap: wrap; }
+
+        .pill {
+            display: inline-flex; align-items: center; gap: 0.45rem;
+            padding: 0.45rem 0.9rem;
+            border-radius: 999px;
+            font-size: 0.85rem; font-weight: 700;
+            background: var(--bg-elevated);
+            border: 1px solid var(--border);
+            color: var(--text-secondary);
+            white-space: nowrap;
+            transition: all 0.2s ease;
+        }
+        .pill i { font-size: 0.82rem; }
+        .pill.timer { background: rgba(248, 111, 3, 0.12); color: var(--primary); border-color: rgba(248, 111, 3, 0.35); }
+        .pill.timer.warning-state { background: rgba(245, 158, 11, 0.15); color: var(--warning); border-color: rgba(245, 158, 11, 0.5); animation: pulseWarn 1s ease-in-out infinite; }
+        @keyframes pulseWarn { 0%,100% { transform: scale(1); } 50% { transform: scale(1.05); } }
+        .pill.window { background: var(--bg-elevated); color: var(--text-primary); }
+        .pill.pr { background: rgba(16, 185, 129, 0.14); color: var(--success); border-color: rgba(16, 185, 129, 0.4); }
+        .pill.dr { background: rgba(139, 92, 246, 0.14); color: var(--isolated); border-color: rgba(139, 92, 246, 0.4); }
+
+        .topbar-actions { display: flex; align-items: center; gap: 0.45rem; flex-shrink: 0; }
+        .icon-btn {
+            width: 38px; height: 38px; border-radius: 10px;
+            background: var(--bg-elevated);
+            border: 1px solid var(--border);
+            color: var(--text-secondary);
+            display: flex; align-items: center; justify-content: center;
+            cursor: pointer; transition: all 0.2s ease; font-size: 0.9rem;
+        }
+        .icon-btn:hover {
+            background: var(--primary); color: white;
+            border-color: var(--primary);
+            transform: translateY(-2px);
+            box-shadow: 0 4px 12px rgba(248, 111, 3, 0.35);
+        }
+
+        /* STATS BAR */
+        .stats-bar {
+            background: var(--bg-card);
+            border: 1px solid var(--border);
+            border-radius: 14px;
+            padding: 0.7rem 1rem;
+            display: grid;
+            grid-template-columns: repeat(7, minmax(0, 1fr));
+            gap: 0.6rem;
+            margin-bottom: 16px;
+            box-shadow: var(--shadow-sm);
+        }
+        .stat-mini {
+            display: flex; align-items: center; gap: 0.7rem;
+            padding: 0.55rem 0.8rem;
+            border-radius: 0.7rem;
+            background: var(--bg-elevated);
+            border: 1px solid var(--border);
+            border-left: 4px solid var(--primary);
+            min-width: 0;
+            transition: all 0.2s ease;
+        }
+        .stat-mini:hover { background: var(--bg-hover); transform: translateY(-2px); box-shadow: var(--shadow-md); }
+        .stat-mini.critical { border-left-color: var(--danger); }
+        .stat-mini.warning { border-left-color: var(--warning); }
+        .stat-mini.healthy { border-left-color: var(--success); }
+        .stat-mini.isolated { border-left-color: var(--isolated); }
+        .stat-mini.info { border-left-color: var(--info); }
+        .stat-mini-icon {
+            width: 36px; height: 36px; border-radius: 9px;
+            display: flex; align-items: center; justify-content: center;
+            font-size: 0.9rem; color: white; flex-shrink: 0;
+            background: var(--primary);
+            box-shadow: 0 2px 8px rgba(0,0,0,0.15);
+        }
+        .stat-mini.info .stat-mini-icon { background: var(--info); }
+        .stat-mini.critical .stat-mini-icon { background: var(--danger); }
+        .stat-mini.warning .stat-mini-icon { background: var(--warning); }
+        .stat-mini.healthy .stat-mini-icon { background: var(--success); }
+        .stat-mini.isolated .stat-mini-icon { background: var(--isolated); }
+        .stat-mini.slow { border-left-color: var(--slow); }
+        .stat-mini.slow .stat-mini-icon { background: var(--slow); }
+        .stat-mini.slow.active-alert { background: var(--slow-soft); }
+        .stat-mini-sub { font-size: 0.68rem; color: var(--slow); font-weight: 700; margin-top: 2px; white-space: nowrap; }
+        .stat-mini-text { display: flex; flex-direction: column; min-width: 0; }
+        .stat-mini-value { font-size: 1.3rem; font-weight: 800; color: var(--text-primary); line-height: 1; }
+        .stat-mini-label { font-size: 0.72rem; color: var(--text-muted); font-weight: 700; text-transform: uppercase; letter-spacing: 0.04em; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; margin-top: 2px; }
+
+        /* MAIN LAYOUT */
+        .main-content {
+            display: grid;
+            grid-template-columns: 380px minmax(0, 1fr);
+            gap: 16px;
+            align-items: start;
+            width: 100%;
+        }
+        .left-panel {
+            display: flex;
+            flex-direction: column;
+            gap: 0.85rem;
+            min-width: 0;
+        }
+        .right-panel { min-width: 0; }
+
+        .card {
+            background: var(--bg-card);
+            border: 1px solid var(--border);
+            border-radius: 0.85rem;
+            box-shadow: var(--shadow-sm);
+            overflow: hidden;
+            transition: background 0.3s ease, border-color 0.3s ease, box-shadow 0.3s ease;
+        }
+
+        /* TIME FILTER */
+        .time-filter-header {
+            padding: 0.8rem 1rem;
+            display: flex; justify-content: space-between; align-items: center;
+            cursor: pointer;
+            background: var(--bg-elevated);
+        }
+        .time-filter-header:hover { background: var(--bg-hover); }
+        .time-filter-title { font-size: 0.95rem; font-weight: 800; color: var(--text-primary); display: flex; align-items: center; gap: 0.5rem; }
+        .time-filter-title i { color: var(--primary); }
+        .time-filter-toggle { color: var(--text-muted); transition: transform 0.3s ease; font-size: 0.85rem; }
+        .time-filter-toggle.expanded { transform: rotate(180deg); }
+        .time-filter-content { display: none; padding: 1rem; border-top: 1px solid var(--border); }
+        .time-filter-content.expanded { display: block; }
+        .time-filter-form { display: flex; flex-direction: column; gap: 0.7rem; }
+        .time-filter-group { display: flex; flex-direction: column; gap: 0.35rem; }
+        .time-filter-label { font-size: 0.82rem; font-weight: 700; color: var(--text-secondary); }
+        .time-filter-input {
+            padding: 0.55rem 0.7rem;
+            border: 1px solid var(--border-strong);
+            border-radius: 0.5rem;
+            font-size: 0.9rem;
+            background: var(--bg-card);
+            color: var(--text-primary);
+            font-family: inherit;
+            width: 100%;
+        }
+        .time-filter-input:focus { outline: none; border-color: var(--primary); box-shadow: 0 0 0 3px rgba(248, 111, 3, 0.15); }
+        .time-filter-actions { display: flex; gap: 0.45rem; }
+        .time-filter-actions .btn { flex: 1; justify-content: center; }
+        .quick-filter-buttons { display: flex; gap: 0.35rem; margin-top: 0.7rem; flex-wrap: wrap; }
+        .quick-filter-btn {
+            background: var(--bg-elevated);
+            color: var(--text-secondary);
+            border: 1px solid var(--border-strong);
+            padding: 0.45rem 0.7rem;
+            border-radius: 0.5rem;
+            font-weight: 700;
+            cursor: pointer;
+            transition: all 0.2s;
+            font-size: 0.8rem;
+            font-family: inherit;
+            flex: 1;
+            min-width: 0;
+        }
+        .quick-filter-btn:hover { background: var(--bg-hover); border-color: var(--primary); color: var(--primary); }
+        .quick-filter-btn.active { background: var(--primary); color: white; border-color: var(--primary); }
+
+        /* BUTTONS */
+        .btn {
+            background: var(--bg-elevated);
+            color: var(--text-secondary);
+            border: 1px solid var(--border-strong);
+            padding: 0.55rem 1rem;
+            border-radius: 0.5rem;
+            font-weight: 700;
+            cursor: pointer;
+            transition: all 0.2s;
+            font-size: 0.87rem;
+            display: inline-flex;
+            align-items: center;
+            gap: 0.45rem;
+            font-family: inherit;
+            white-space: nowrap;
+        }
+        .btn:hover { background: var(--bg-hover); border-color: var(--primary); color: var(--primary); transform: translateY(-1px); }
+        .btn.primary { background: var(--primary); color: white; border-color: var(--primary); }
+        .btn.primary:hover { background: var(--primary-dark); color: white; }
+        .btn.isolated { background: var(--isolated); color: white; border-color: var(--isolated); }
+        .btn.isolated:hover { color: white; opacity: 0.9; }
+        .btn.success { background: var(--success); color: white; border-color: var(--success); }
+        .btn.success:hover { color: white; opacity: 0.9; }
+
+        .controls-row { display: flex; gap: 0.45rem; flex-wrap: wrap; padding: 0.7rem; }
+        .controls-row .btn { flex: 1; justify-content: center; }
+
+        /* IMPACTED / ISOLATED */
+        .impacted-section { border-left: 5px solid var(--danger); }
+        .impacted-section.isolated { border-left-color: var(--isolated); }
+        .impacted-header {
+            padding: 0.7rem 1rem;
+            display: flex; justify-content: space-between; align-items: center;
+            gap: 0.5rem;
+            border-bottom: 1px solid var(--border);
+            background: var(--bg-elevated);
+        }
+        .impacted-title { font-size: 0.95rem; font-weight: 800; color: var(--danger); display: flex; align-items: center; gap: 0.45rem; }
+        .impacted-title.isolated { color: var(--isolated); }
+        .impacted-count {
+            background: var(--danger); color: white;
+            padding: 0.15rem 0.7rem;
+            border-radius: 999px;
+            font-size: 0.78rem; font-weight: 800;
+        }
+        .impacted-count.isolated { background: var(--isolated); }
+        .impacted-content {
+            padding: 0.65rem 0.85rem 0.85rem;
+            max-height: 280px;
+            overflow-y: auto;
+        }
+        .impacted-list { display: flex; flex-direction: column; gap: 0.45rem; }
+        .impacted-server-item {
+            background: var(--bg-elevated);
+            border: 1px solid var(--border);
+            border-radius: 0.55rem;
+            padding: 0.6rem 0.85rem;
+            display: flex; align-items: center; justify-content: space-between;
+            gap: 0.55rem;
+            font-size: 0.88rem;
+            position: relative;
+            overflow: hidden;
+            transition: all 0.2s ease;
+        }
+        .impacted-server-item::before { content: ''; position: absolute; left: 0; top: 0; height: 100%; width: 4px; background: var(--danger); }
+        .impacted-server-item.warning::before { background: var(--warning); }
+        .impacted-server-item.isolated::before { background: var(--isolated); }
+        .impacted-server-item:hover { background: var(--bg-hover); transform: translateX(3px); }
+        .impacted-broker { font-weight: 800; color: var(--text-primary); flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+        .impacted-ip { color: var(--text-muted); font-family: 'Courier New', monospace; flex-shrink: 0; font-weight: 700; font-size: 0.85rem; }
+        .impacted-hits {
+            color: white;
+            padding: 0.2rem 0.6rem;
+            border-radius: 0.4rem;
+            font-weight: 800;
+            font-size: 0.78rem;
+            min-width: 55px;
+            text-align: center;
+        }
+        .impacted-hits.critical { background: var(--danger); }
+        .impacted-hits.warning { background: var(--warning); }
+        .impacted-hits.isolated { background: var(--isolated); }
+
+        /* BROKER CARDS */
+        .broker-cards-container {
+            display: grid;
+            grid-template-columns: repeat(auto-fill, minmax(360px, 1fr));
+            gap: 0.9rem;
+            width: 100%;
+        }
+        .broker-card {
+            background: var(--bg-card);
+            border: 1px solid var(--border);
+            border-radius: 0.85rem;
+            box-shadow: var(--shadow-sm);
+            transition: all 0.25s ease;
+            display: flex;
+            flex-direction: column;
+            position: relative;
+            overflow: hidden;
+            min-width: 0;
+        }
+        .broker-card::before { content: ''; position: absolute; top: 0; left: 0; width: 100%; height: 4px; }
+        .broker-card.critical::before { background: var(--danger); }
+        .broker-card.warning::before { background: var(--warning); }
+        .broker-card.healthy::before { background: var(--success); }
+        .broker-card.isolated::before { background: var(--isolated); }
+        .broker-card:hover { transform: translateY(-3px); box-shadow: var(--shadow-lg); }
+
+        .broker-header {
+            padding: 0.9rem 1.1rem;
+            border-bottom: 1px solid var(--border);
+            display: flex; justify-content: space-between; align-items: flex-start;
+            gap: 0.7rem;
+        }
+        .broker-info { flex: 1; min-width: 0; }
+        .broker-name {
+            font-size: 1.15rem; font-weight: 800; color: var(--text-primary);
+            margin-bottom: 0.25rem;
+            display: flex; align-items: center; gap: 0.5rem;
+            word-break: break-word;
+            line-height: 1.2;
+        }
+        .broker-port { color: var(--text-muted); font-size: 0.85rem; font-weight: 700; }
+        .broker-port i { margin-right: 0.3rem; color: var(--text-faint); }
+        .broker-status { display: flex; flex-direction: column; align-items: flex-end; gap: 0.3rem; flex-shrink: 0; }
+        .status-badge {
+            padding: 0.3rem 0.75rem;
+            border-radius: 999px;
+            font-size: 0.72rem; font-weight: 800;
+            text-transform: uppercase;
+            letter-spacing: 0.04em;
+            white-space: nowrap;
+            color: white;
+        }
+        .status-badge.healthy { background: var(--success); }
+        .status-badge.warning { background: var(--warning); }
+        .status-badge.critical { background: var(--danger); }
+        .status-badge.isolated { background: var(--isolated); }
+        .total-hits { color: var(--text-primary); font-size: 1.2rem; font-weight: 800; white-space: nowrap; line-height: 1; }
+        .total-hits-label { font-size: 0.68rem; color: var(--text-muted); font-weight: 700; text-transform: uppercase; letter-spacing: 0.06em; }
+
+        .broker-body { padding: 0.9rem 1.1rem; flex: 1; display: flex; flex-direction: column; gap: 0.9rem; }
+        .server-stats {
+            display: grid;
+            grid-template-columns: repeat(6, minmax(0, 1fr));
+            gap: 0.4rem;
+            padding-bottom: 0.85rem;
+            border-bottom: 1px solid var(--border);
+        }
+        .server-stat {
+            text-align: center;
+            padding: 0.5rem 0.25rem;
+            border-radius: 0.5rem;
+            background: var(--bg-elevated);
+            min-width: 0;
+        }
+        .server-stat-value { font-size: 1.15rem; font-weight: 800; color: var(--text-primary); line-height: 1; margin-bottom: 0.25rem; }
+        .server-stat-label { font-size: 0.68rem; color: var(--text-muted); font-weight: 700; text-transform: uppercase; letter-spacing: 0.03em; }
+
+        .server-list {
+            display: grid;
+            grid-template-columns: repeat(auto-fill, minmax(150px, 1fr));
+            gap: 0.45rem;
+        }
+        .server-item {
+            display: flex; justify-content: space-between; align-items: center;
+            padding: 0.55rem 0.7rem;
+            background: var(--bg-elevated);
+            border-radius: 0.5rem;
+            transition: all 0.2s;
+            font-size: 0.85rem;
+            border-left: 3px solid var(--border-strong);
+            position: relative;
+            min-width: 0;
+        }
+        .server-item:hover { background: var(--bg-hover); transform: translateX(2px); }
+        .server-ip {
+            font-weight: 800;
+            color: var(--text-secondary);
+            font-family: 'Courier New', monospace;
+            display: flex; align-items: center; gap: 0.45rem;
+            font-size: 0.85rem;
+            min-width: 0;
+            overflow: hidden;
+            text-overflow: ellipsis;
+            white-space: nowrap;
+        }
+        .server-hits {
+            font-weight: 800;
+            padding: 0.25rem 0.55rem;
+            border-radius: 0.4rem;
+            background: var(--bg-card);
+            border: 1px solid var(--border);
+            min-width: 3rem;
+            text-align: center;
+            font-size: 0.8rem;
+            flex-shrink: 0;
+            color: var(--text-secondary);
+        }
+        .server-hits.healthy { color: var(--success); border-color: var(--success); background: rgba(16, 185, 129, 0.12); }
+        .server-hits.warning { color: var(--warning); border-color: var(--warning); background: rgba(245, 158, 11, 0.12); }
+        .server-hits.critical, .server-hits.zero { color: var(--danger); border-color: var(--danger); background: rgba(239, 68, 68, 0.12); }
+        .server-hits.isolated { color: var(--isolated); border-color: var(--isolated); background: rgba(139, 92, 246, 0.12); }
+
+        .broker-footer {
+            padding: 0.55rem 1.1rem;
+            background: var(--bg-footer);
+            border-top: 1px solid var(--border);
+            display: flex; justify-content: space-between; align-items: center;
+            font-size: 0.78rem;
+            color: var(--text-muted);
+            font-weight: 600;
+        }
+
+        .status-indicator { display: inline-block; width: 11px; height: 11px; border-radius: 50%; flex-shrink: 0; }
+        .status-indicator.healthy { background: var(--success); }
+        .status-indicator.warning { background: var(--warning); }
+        .status-indicator.critical { background: var(--danger); }
+        .status-indicator.isolated { background: var(--isolated); }
+
+        [data-full-ip] { position: relative; cursor: help; }
+        [data-full-ip]:hover::after {
+            content: attr(data-full-ip);
+            position: absolute; bottom: 100%; left: 50%;
+            transform: translateX(-50%);
+            padding: 0.4rem 0.8rem;
+            background: var(--text-primary);
+            color: var(--bg-card);
+            border-radius: 0.4rem;
+            font-size: 0.78rem;
+            white-space: nowrap;
+            z-index: 1000;
+            pointer-events: none;
+            margin-bottom: 0.4rem;
+            box-shadow: var(--shadow-md);
+            font-weight: 700;
+        }
+
+        .no-impacted {
+            display: flex; flex-direction: column;
+            align-items: center; justify-content: center;
+            text-align: center;
+            color: var(--text-muted);
+            padding: 1.5rem 1rem;
+            min-height: 120px;
+            font-size: 0.9rem;
+        }
+        .no-impacted i { font-size: 1.75rem; margin-bottom: 0.5rem; display: block; }
+        .no-impacted p { margin-bottom: 0.2rem; font-weight: 700; color: var(--text-secondary); font-size: 0.95rem; }
+        .no-impacted small { color: var(--text-faint); font-size: 0.78rem; font-weight: 500; }
+
+        /* ===== SLOW REQUESTS (> threshold sec) ===== */
+        .impacted-section.slow { border-left-color: var(--slow); }
+        .impacted-title.slow { color: var(--slow); }
+        .impacted-count.slow { background: var(--slow); }
+        .impacted-server-item.slow::before { background: var(--slow); }
+        .impacted-hits.slow { background: var(--slow); }
+        .slow-note {
+            font-size: 0.75rem; color: var(--text-muted); font-weight: 600;
+            padding: 0.5rem 1rem; border-bottom: 1px dashed var(--border);
+            background: var(--bg-card);
+        }
+        .slow-note b { color: var(--slow); }
+        .slow-bar-track { height: 5px; border-radius: 3px; background: var(--border); margin-top: 0.35rem; overflow: hidden; }
+        .slow-bar-fill { height: 100%; background: var(--slow); border-radius: 3px; }
+        .slow-row { display: flex; flex-direction: column; flex: 1; min-width: 0; }
+        .slow-row-top { display: flex; align-items: center; justify-content: space-between; gap: 0.5rem; }
+
+        .slow-chip {
+            display: inline-flex; align-items: center; gap: 0.3rem;
+            padding: 0.25rem 0.6rem;
+            border-radius: 999px;
+            font-size: 0.7rem; font-weight: 800;
+            background: var(--slow-soft); color: var(--slow);
+            border: 1px solid var(--slow);
+            white-space: nowrap;
+        }
+        .broker-card.has-slow { box-shadow: 0 0 0 2px var(--slow-soft), var(--shadow-sm); }
+        .broker-card.has-slow .broker-footer { color: var(--slow); }
+
+        .server-item.slow {
+            border-left-color: var(--slow);
+            background: var(--slow-soft);
+            padding-top: 0.9rem;
+        }
+        .server-slow-tag {
+            position: absolute; top: -1px; right: 6px;
+            font-size: 0.62rem; font-weight: 800;
+            color: #fff; background: var(--slow);
+            padding: 0.05rem 0.4rem;
+            border-radius: 0 0 0.35rem 0.35rem;
+            letter-spacing: 0.02em;
+        }
+        body:not(.no-blink) .server-item.slow .server-slow-tag { animation: slowPulse 1.6s ease-in-out infinite; }
+        @keyframes slowPulse { 0%,100% { opacity: 1; } 50% { opacity: 0.55; } }
+
+        .btn.slow { background: var(--slow); color: white; border-color: var(--slow); }
+        .btn.slow:hover { color: white; opacity: 0.9; }
+
+        .legend-row {
+            display: flex; flex-wrap: wrap; gap: 0.5rem 0.9rem;
+            padding: 0.6rem 0.9rem;
+            font-size: 0.75rem; font-weight: 700; color: var(--text-muted);
+            border-top: 1px solid var(--border);
+        }
+        .legend-row span { display: inline-flex; align-items: center; gap: 0.35rem; }
+        .legend-dot { width: 10px; height: 10px; border-radius: 3px; display: inline-block; }
+
+        .impacted-content::-webkit-scrollbar { width: 8px; }
+        .impacted-content::-webkit-scrollbar-track { background: var(--scrollbar-track); border-radius: 4px; }
+        .impacted-content::-webkit-scrollbar-thumb { background: var(--scrollbar-thumb); border-radius: 4px; }
+
+        @media (max-width: 1400px) {
+            .stats-bar { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+        }
+        @media (max-width: 1200px) {
+            .stats-bar { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+            .main-content { grid-template-columns: 340px minmax(0, 1fr); }
+            .broker-cards-container { grid-template-columns: repeat(auto-fill, minmax(320px, 1fr)); }
+        }
+        @media (max-width: 1024px) {
+            .main-content { grid-template-columns: 1fr; }
+        }
+        @media (max-width: 768px) {
+            body { font-size: 16px; }
+            .sys-content { padding: 16px 14px 32px; }
+            .stats-bar { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+            .stat-mini-value { font-size: 1.15rem; }
+            .broker-cards-container { grid-template-columns: 1fr; gap: 0.8rem; }
+            .server-list { grid-template-columns: repeat(auto-fill, minmax(140px, 1fr)); }
+            .topbar-center { display: none; }
+            .brand-sub { display: none; }
+        }
+        @media (max-width: 480px) {
+            .controls-row { flex-direction: column; }
+            .controls-row .btn { width: 100%; }
+            .quick-filter-buttons { flex-direction: column; }
+            .quick-filter-btn { width: 100%; }
+        }
+    </style>
+    <script type="text/javascript" src="<%=request.getContextPath()%>/js/xlsx.full.min.js"></script>
+</head>
+<body>
+
+<jsp:include page="./roleHeader.jsp" />
+
+<%
+    // ✅ CORRECT jsBrokerMap — no syntax error
+    StringBuilder jsBrokerMap = new StringBuilder();
+    if (criticalServersByBroker != null && !criticalServersByBroker.isEmpty()) {
+        int brokerIndex = 0;
+        for (Map.Entry<String, List<String>> entry : criticalServersByBroker.entrySet()) {
+            if (brokerIndex > 0) jsBrokerMap.append(",");
+            String broker = entry.getKey()
+                .replace("\\", "\\\\")
+                .replace("'", "\\'")
+                .replace("\"", "&quot;");
+            jsBrokerMap.append("\"").append(broker).append("\":[");
+            List<String> ips = entry.getValue();
+            for (int i = 0; i < ips.size(); i++) {
+                if (i > 0) jsBrokerMap.append(",");
+                String ip = ips.get(i)
+                    .replace("\\", "\\\\")
+                    .replace("'", "\\'")
+                    .replace("\"", "&quot;");
+                jsBrokerMap.append("\"").append(ip).append("\"");
+            }
+            jsBrokerMap.append("]");
+            brokerIndex++;
+        }
+    }
+%>
+
+<div class="new-wrapper">
+<div class="sys-content">
+
+<!-- PAGE TOPBAR -->
+<div class="topbar">
+    <div class="brand">
+        <div class="brand-logo"><i class="fas fa-server"></i></div>
+        <div>
+            <div class="brand-title">SYS Broker Monitor</div>
+            <div class="brand-sub">Rolling 60-min window - updated every 10 min</div>
+        </div>
+    </div>
+
+    <div class="topbar-center">
+        <span class="pill timer" id="refreshTimer"><i class="fas fa-sync-alt"></i> <span id="ten-countdown">10:00</span></span>
+        <span class="pill window"><i class="fas fa-clock"></i> <%=runTimeDisplay%></span>
+        <% if ("PR".equals(flagStatus)) { %>
+            <span class="pill pr"><i class="fas fa-circle-check"></i> PR</span>
+        <% } else if ("DR".equals(flagStatus)) { %>
+            <span class="pill dr"><i class="fas fa-shield-halved"></i> DR</span>
+        <% } %>
+    </div>
+
+    <div class="topbar-actions">
+        <button class="icon-btn" onclick="toggleBlinking()" id="blinkToggleBtn" title="Toggle blinking">
+            <i class="fas fa-eye" id="blinkIcon"></i>
+        </button>
+        <button class="icon-btn" onclick="testVoice()" title="Test voice">
+            <i class="fas fa-play"></i>
+        </button>
+        <button class="icon-btn" onclick="toggleMute()" id="muteBtn" title="Mute/Unmute">
+            <i class="fas fa-volume-up" id="muteIcon"></i>
+        </button>
+    </div>
+</div>
+
+<!-- STATS BAR -->
+<div class="stats-bar">
+    <div class="stat-mini">
+        <div class="stat-mini-icon"><i class="fas fa-server"></i></div>
+        <div class="stat-mini-text">
+            <span class="stat-mini-value"><%=totalBrokers%></span>
+            <span class="stat-mini-label">Brokers</span>
+        </div>
+    </div>
+    <div class="stat-mini info">
+        <div class="stat-mini-icon"><i class="fas fa-network-wired"></i></div>
+        <div class="stat-mini-text">
+            <span class="stat-mini-value"><%=totalServers%></span>
+            <span class="stat-mini-label">Servers</span>
+        </div>
+    </div>
+    <div class="stat-mini isolated">
+        <div class="stat-mini-icon"><i class="fas fa-shield-alt"></i></div>
+        <div class="stat-mini-text">
+            <span class="stat-mini-value"><%=isolatedBrokersCount%></span>
+            <span class="stat-mini-label">Isolated</span>
+        </div>
+    </div>
+    <div class="stat-mini critical">
+        <div class="stat-mini-icon"><i class="fas fa-exclamation-triangle"></i></div>
+        <div class="stat-mini-text">
+            <span class="stat-mini-value"><%=criticalBrokers%></span>
+            <span class="stat-mini-label">Critical</span>
+        </div>
+    </div>
+    <div class="stat-mini warning">
+        <div class="stat-mini-icon"><i class="fas fa-exclamation-circle"></i></div>
+        <div class="stat-mini-text">
+            <span class="stat-mini-value"><%=warningBrokers%></span>
+            <span class="stat-mini-label">Warning</span>
+        </div>
+    </div>
+    <div class="stat-mini healthy">
+        <div class="stat-mini-icon"><i class="fas fa-check-circle"></i></div>
+        <div class="stat-mini-text">
+            <span class="stat-mini-value"><%=healthyBrokers%></span>
+            <span class="stat-mini-label">Healthy</span>
+        </div>
+    </div>
+    <div class="stat-mini slow <%= slowServersCount > 0 ? "active-alert" : "" %>"
+         title="Servers having at least one request slower than <%=slowThresholdSec%> sec (Orch to Backend)">
+        <div class="stat-mini-icon"><i class="fas fa-hourglass-half"></i></div>
+        <div class="stat-mini-text">
+            <span class="stat-mini-value"><%= slowDataAvailable ? String.valueOf(slowServersCount) : "-" %></span>
+            <span class="stat-mini-label">Slow &gt;<%=slowThresholdSec%>s</span>
+            <% if (slowDataAvailable && slowServersCount > 0) { %>
+            <span class="stat-mini-sub"><%=String.format("%,d", totalSlowRequests)%> req / <%=slowBrokersCount%> brokers</span>
+            <% } %>
+        </div>
+    </div>
+</div>
+
+<!-- MAIN CONTENT -->
+<div class="main-content">
+    <div class="left-panel">
+        <div class="card">
+            <div class="time-filter-header" onclick="toggleTimeFilter()">
+                <div class="time-filter-title"><i class="fas fa-filter"></i> Time Filter</div>
+                <div class="time-filter-toggle"><i class="fas fa-chevron-down"></i></div>
+            </div>
+            <div class="time-filter-content" id="timeFilterContent">
+                <form id="timeFilterForm" method="GET" class="time-filter-form">
+                    <div class="time-filter-group">
+                        <label class="time-filter-label" for="fromDateTime">From:</label>
+                        <input type="datetime-local" id="fromDateTime" name="fromDateTime" class="time-filter-input" value="<%=fromDateTime%>">
+                    </div>
+                    <div class="time-filter-group">
+                        <label class="time-filter-label" for="toDateTime">To:</label>
+                        <input type="datetime-local" id="toDateTime" name="toDateTime" class="time-filter-input" value="<%=toDateTime%>">
+                    </div>
+                    <div class="time-filter-actions">
+                        <button type="submit" class="btn primary"><i class="fas fa-search"></i> Apply</button>
+                        <button type="button" class="btn" onclick="resetTimeFilter()"><i class="fas fa-rotate-left"></i> Reset</button>
+                    </div>
+                </form>
+                <div class="quick-filter-buttons">
+                    <button type="button" class="quick-filter-btn" onclick="setQuickFilter(10)">10m</button>
+                    <button type="button" class="quick-filter-btn" onclick="setQuickFilter(15)">15m</button>
+                    <button type="button" class="quick-filter-btn" onclick="setQuickFilter(30)">30m</button>
+                    <button type="button" class="quick-filter-btn" onclick="setQuickFilter(60)">1h</button>
+                    <button type="button" class="quick-filter-btn" onclick="setQuickFilter(120)">2h</button>
+                    <button type="button" class="quick-filter-btn" onclick="setQuickFilter(360)">6h</button>
+                </div>
+            </div>
+        </div>
+
+        <div class="card">
+            <div class="controls-row">
+                <button class="btn primary" onclick="openNewPage()"><i class="fas fa-exchange-alt"></i> EXP</button>
+                <button class="btn isolated" onclick="showIsolatedOnly()"><i class="fas fa-shield-alt"></i> ISO Only</button>
+                <button class="btn slow" onclick="showSlowOnly()"><i class="fas fa-hourglass-half"></i> Slow Only</button>
+                <button class="btn success" onclick="showAllBrokers()" id="showAllBtn" style="display: none;"><i class="fas fa-globe"></i> All</button>
+            </div>
+            <div class="legend-row">
+                <span><i class="legend-dot" style="background: var(--success);"></i> Healthy</span>
+                <span><i class="legend-dot" style="background: var(--warning);"></i> Low hits</span>
+                <span><i class="legend-dot" style="background: var(--danger);"></i> 0 hits</span>
+                <span><i class="legend-dot" style="background: var(--isolated);"></i> Isolated</span>
+                <span><i class="legend-dot" style="background: var(--slow);"></i> Request &gt; <%=slowThresholdSec%>s</span>
+            </div>
+        </div>
+
+        <!-- SLOW SERVERS (requests > threshold sec) -->
+        <div class="card impacted-section slow">
+            <div class="impacted-header">
+                <div class="impacted-title slow"><i class="fas fa-hourglass-half"></i> Slow Servers &gt; <%=slowThresholdSec%>s
+                    <span class="impacted-count slow"><%= slowDataAvailable ? String.valueOf(slowServersCount) : "-" %></span>
+                </div>
+            </div>
+            <div class="slow-note">
+                Count = requests where <b>Orch &rarr; Backend</b> took more than <b><%=slowThresholdSec%> sec</b> in this window.
+            </div>
+            <div class="impacted-content">
+                <% if (!slowDataAvailable) { %>
+                <div class="no-impacted">
+                    <i class="fas fa-database" style="color: var(--text-faint);"></i>
+                    <p>Slow data not available</p>
+                    <small>ABOVE_5S_COUNT / SLOW_THRESHOLD columns missing</small>
+                </div>
+                <% } else if (slowServersCount > 0) {
+                       int maxSlow = 1;
+                       for (Map<String, String> s : slowServersList) maxSlow = Math.max(maxSlow, Integer.parseInt(s.get("slow")));
+                %>
+                <div class="impacted-list">
+                    <% for (Map<String, String> server : slowServersList) {
+                           int slowVal = Integer.parseInt(server.get("slow"));
+                           int pct = Math.max(4, (int) Math.round(slowVal * 100.0 / maxSlow));
+                    %>
+                    <div class="impacted-server-item slow" data-full-ip="<%=server.get("ip")%>">
+                        <div class="slow-row">
+                            <div class="slow-row-top">
+                                <span class="impacted-broker"><%=server.get("broker")%></span>
+                                <span class="impacted-ip"><%=server.get("displayIP")%></span>
+                                <span class="impacted-hits slow" title="<%=slowVal%> requests took more than <%=slowThresholdSec%> sec"><%=String.format("%,d", slowVal)%></span>
+                            </div>
+                            <div class="slow-bar-track"><div class="slow-bar-fill" style="width: <%=pct%>%;"></div></div>
+                        </div>
+                    </div>
+                    <% } %>
+                </div>
+                <% } else { %>
+                <div class="no-impacted">
+                    <i class="fas fa-bolt" style="color: var(--success);"></i>
+                    <p>No Slow Requests</p>
+                    <small>Every request was under <%=slowThresholdSec%> sec</small>
+                </div>
+                <% } %>
+            </div>
+        </div>
+
+        <div class="card impacted-section">
+            <div class="impacted-header">
+                <div class="impacted-title"><i class="fas fa-exclamation-triangle"></i> Impacted Servers <span class="impacted-count"><%=impactedServers%></span></div>
+            </div>
+            <div class="impacted-content">
+                <% if (impactedServers > 0) { %>
+                <div class="impacted-list">
+                    <% for (Map<String, String> server : impactedServersList) { %>
+                    <div class="impacted-server-item <%=server.get("status")%>" data-full-ip="<%=server.get("ip")%>">
+                        <span class="impacted-broker"><%=server.get("broker")%></span>
+                        <span class="impacted-ip"><%=server.get("displayIP")%></span>
+                        <span class="impacted-hits <%=server.get("status")%>"><%=String.format("%,d", Integer.parseInt(server.get("hits")))%></span>
+                    </div>
+                    <% } %>
+                </div>
+                <% } else { %>
+                <div class="no-impacted">
+                    <i class="fas fa-check-circle" style="color: var(--success);"></i>
+                    <p>No Impacted Servers</p>
+                    <small>All systems normal</small>
+                </div>
+                <% } %>
+            </div>
+        </div>
+
+        <div class="card impacted-section isolated">
+            <div class="impacted-header">
+                <div class="impacted-title isolated"><i class="fas fa-shield-alt"></i> Isolated Servers <span class="impacted-count isolated"><%=isolatedServers%></span></div>
+            </div>
+            <div class="impacted-content">
+                <% if (isolatedServers > 0) { %>
+                <div class="impacted-list">
+                    <% for (Map<String, String> server : isolatedServersList) { %>
+                    <div class="impacted-server-item isolated" data-full-ip="<%=server.get("ip")%>">
+                        <span class="impacted-broker"><%=server.get("broker")%></span>
+                        <span class="impacted-ip"><%=server.get("displayIP")%></span>
+                        <span class="impacted-hits isolated">ISO</span>
+                    </div>
+                    <% } %>
+                </div>
+                <% } else { %>
+                <div class="no-impacted">
+                    <i class="fas fa-check-circle" style="color: var(--success);"></i>
+                    <p>No Isolated Servers</p>
+                    <small>All brokers normal</small>
+                </div>
+                <% } %>
+            </div>
+        </div>
+    </div>
+
+    <div class="right-panel">
+        <div class="broker-cards-container" id="brokerCardsContainer">
+            <%
+                if (brokerDataList.isEmpty()) {
+            %>
+                <div class="card" style="grid-column: 1 / -1; text-align: center; padding: 3rem 1.5rem;">
+                    <i class="fas fa-database" style="font-size: 3rem; color: var(--text-faint); margin-bottom: 0.9rem;"></i>
+                    <h3 style="color: var(--text-secondary); margin-bottom: 0.5rem; font-size: 1.15rem;">No Brokers Found</h3>
+                    <p style="color: var(--text-muted); font-size: 0.9rem;">No data available for selected range.</p>
+                    <button class="btn primary" onclick="location.reload()" style="margin-top: 1rem;"><i class="fas fa-rotate-right"></i> Refresh</button>
+                </div>
+            <%
+                } else {
+                    for (Map<String, Object> brokerData : brokerDataList) {
+                        String broker = (String) brokerData.get("broker");
+                        String port = (String) brokerData.get("port");
+                        String brokerStatus = (String) brokerData.get("brokerStatus");
+                        List<Map<String, String>> serverList = (List<Map<String, String>>) brokerData.get("serverList");
+                        int totalHits = (Integer) brokerData.get("totalHits");
+                        int criticalCount = (Integer) brokerData.get("criticalCount");
+                        int warningCount = (Integer) brokerData.get("warningCount");
+                        int isolatedCount = (Integer) brokerData.get("isolatedCount");
+                        int serverCount = (Integer) brokerData.get("serverCount");
+                        int healthyCount = (Integer) brokerData.get("healthyCount");
+                        int brokerSlowServers = (Integer) brokerData.getOrDefault("slowServers", 0);
+                        int brokerSlowRequests = (Integer) brokerData.getOrDefault("slowRequests", 0);
+            %>
+                <div class="broker-card <%= brokerStatus %> <%= brokerSlowServers > 0 ? "has-slow" : "" %>" data-status="<%= brokerStatus %>" data-broker="<%= broker %>" data-slow="<%= brokerSlowServers %>">
+                    <div class="broker-header">
+                        <div class="broker-info">
+                            <div class="broker-name"><span class="status-indicator <%= brokerStatus %>"></span><%= broker != null ? broker : "Unknown" %></div>
+                            <div class="broker-port"><i class="fas fa-plug"></i>Port: <%= port != null ? port : "N/A" %></div>
+                        </div>
+                        <div class="broker-status">
+                            <div class="status-badge <%= brokerStatus %>"><%= brokerStatus.equals("healthy") ? "Healthy" : brokerStatus.equals("warning") ? "Warning" : brokerStatus.equals("critical") ? "Critical" : "Isolated" %></div>
+                            <div class="total-hits"><%= String.format("%,d", totalHits) %></div>
+                            <div class="total-hits-label">Total Hits</div>
+                            <% if (brokerSlowServers > 0) { %>
+                            <span class="slow-chip" title="<%=brokerSlowRequests%> requests slower than <%=slowThresholdSec%> sec on <%=brokerSlowServers%> server(s)">
+                                <i class="fas fa-hourglass-half"></i> <%=String.format("%,d", brokerSlowRequests)%> &gt;<%=slowThresholdSec%>s
+                            </span>
+                            <% } %>
+                        </div>
+                    </div>
+                    <div class="broker-body">
+                        <div class="server-stats">
+                            <div class="server-stat"><div class="server-stat-value"><%= serverCount %></div><div class="server-stat-label">Total</div></div>
+                            <div class="server-stat"><div class="server-stat-value" style="color: var(--success);"><%= healthyCount %></div><div class="server-stat-label">OK</div></div>
+                            <div class="server-stat"><div class="server-stat-value" style="color: var(--warning);"><%= warningCount %></div><div class="server-stat-label">Warn</div></div>
+                            <div class="server-stat"><div class="server-stat-value" style="color: var(--danger);"><%= criticalCount %></div><div class="server-stat-label">Crit</div></div>
+                            <div class="server-stat"><div class="server-stat-value" style="color: var(--isolated);"><%= isolatedCount %></div><div class="server-stat-label">ISO</div></div>
+                            <div class="server-stat" title="Servers with requests slower than <%=slowThresholdSec%> sec"><div class="server-stat-value" style="color: var(--slow);"><%= brokerSlowServers %></div><div class="server-stat-label">Slow</div></div>
+                        </div>
+                        <div class="server-list">
+                            <%
+                                for (Map<String, String> server : serverList) {
+                                    String ip = server.get("ip");
+                                    String displayIP = server.get("displayIP");
+                                    String hits = server.get("hits");
+                                    String status = server.get("status");
+                                    int serverSlow = 0;
+                                    try { serverSlow = Integer.parseInt(server.get("slow")); } catch (Exception ex) { serverSlow = 0; }
+                                    String tip = ip + (serverSlow > 0 ? " | " + serverSlow + " requests > " + slowThresholdSec + "s" : "");
+                            %>
+                                <div class="server-item <%= serverSlow > 0 ? "slow" : "" %>" data-full-ip="<%= tip %>">
+                                    <% if (serverSlow > 0) { %><span class="server-slow-tag"><i class="fas fa-hourglass-half"></i> <%= serverSlow %></span><% } %>
+                                    <span class="server-ip"><span class="status-indicator <%= status %>"></span><%= displayIP %></span>
+                                    <span class="server-hits <%= status %>">
+                                        <% if (status.equals("isolated")) { %>ISO<% } else { %><%= String.format("%,d", Integer.parseInt(hits)) %><% } %>
+                                    </span>
+                                </div>
+                            <%
                                 }
-                            } catch (NumberFormatException nfe) {
-                                result.put(key, value);
-                            }
-                        }
+                            %>
+                        </div>
+                    </div>
+                    <div class="broker-footer">
+                        <span><i class="far fa-clock"></i> <%=runTimeDisplay%></span>
+                        <% if (brokerSlowServers > 0) { %>
+                        <span><i class="fas fa-hourglass-half"></i> <%=brokerSlowServers%>/<%=serverCount%> servers slow</span>
+                        <% } %>
+                    </div>
+                </div>
+            <%
                     }
                 }
-            } catch (Exception ex) {
-                System.err.println(nowLabel()
-                        + " Custom JSON parsing failed: " + ex.getMessage());
-            }
-        }
-        return result;
+            %>
+        </div>
+    </div>
+</div>
+
+</div>
+</div>
+
+<script>
+    /* ============================================================
+       ✅ VOICE ALERT SYSTEM
+       ============================================================ */
+    let speechSynthesis = window.speechSynthesis;
+    let isVoiceEnabled = true;
+    let isMuted = false;
+    let voices = [];
+    let voicePlayCount = 0;
+    const MAX_VOICE_PLAYS = 3;
+
+    const criticalServersByBroker = { <%= jsBrokerMap.toString() %> };
+
+    function cleanForPronunciation(text) {
+        if (!text) return '';
+        let cleaned = text.replace(/SYS/gi, 'S Y S');
+        cleaned = cleaned.replace(/_/g, ' ');
+        cleaned = cleaned.replace(/\./g, ' dot ');
+        return cleaned;
     }
 
-    private static void detectIsolatedBrokers(JSONObject urlData) {
-        isolatedBrokers.clear();
-        if (urlData == null || urlData.length() == 0) return;
-        Iterator<String> serverKeys = urlData.keys();
-        while (serverKeys.hasNext()) {
-            String serverKey = serverKeys.next();
-            Object serverObj = urlData.opt(serverKey);
-            if (serverObj instanceof JSONObject) {
-                JSONObject serverData = (JSONObject) serverObj;
-                String ip = serverData.optString("ip", "");
-                if (ip.isEmpty()) continue;
-                Object brokerObj = serverData.opt("BROKER");
-                if (brokerObj instanceof JSONObject) {
-                    JSONObject brokerData = (JSONObject) brokerObj;
-                    if (!isolatedBrokers.containsKey(ip)) {
-                        isolatedBrokers.put(ip, new HashMap<>());
-                    }
-                    Iterator<String> brokerKeys = brokerData.keys();
-                    while (brokerKeys.hasNext()) {
-                        String brokerName = brokerKeys.next();
-                        Object brokerArrayObj = brokerData.opt(brokerName);
-                        if (brokerArrayObj instanceof JSONArray) {
-                            JSONArray brokerArray = (JSONArray) brokerArrayObj;
-                            if (brokerArray.length() >= 2) {
-                                int isolatedFlag = brokerArray.optInt(1, -1);
-                                boolean isIsolated = (isolatedFlag == 0);
-                                isolatedBrokers.get(ip).put(brokerName, isIsolated);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    private static String generateCaseStatements() {
-        StringBuilder brokerCase = new StringBuilder("(\n CASE\n");
-        StringBuilder portCase = new StringBuilder("(\n CASE\n");
-
-        for (Map.Entry<String, String> entry : brokerMapping.entrySet()) {
-            String brokerNames = entry.getKey();
-            String expPorts = entry.getValue();
-            String mappedPort = portMapping.get(entry.getKey());
-
-            List<String> brokerList = parseCommaSeparatedValues(brokerNames);
-            List<String> portList = parseCommaSeparatedValues(expPorts);
-
-            if (brokerNames.contains("AADHAR")) {
-                brokerCase.append(" WHEN TRIM(BROKER_NAME) IN (").append(formatList(brokerList))
-                        .append(") OR TRIM(EXP_PORT) IN (").append(formatList(portList))
-                        .append(") THEN 'AADHAR_EXP'\n");
-                portCase.append(" WHEN TRIM(BROKER_NAME) IN (").append(formatList(brokerList))
-                        .append(") OR TRIM(EXP_PORT) IN (").append(formatList(portList)).append(") THEN '")
-                        .append(mappedPort).append("'\n");
+    function buildSequentialMessage() {
+        const brokerKeys = Object.keys(criticalServersByBroker);
+        if (brokerKeys.length === 0) return '';
+        let messageParts = [];
+        for (let i = 0; i < brokerKeys.length; i++) {
+            let broker = brokerKeys[i];
+            let servers = criticalServersByBroker[broker];
+            if (!servers || servers.length === 0) continue;
+            let cleanBroker = cleanForPronunciation(broker);
+            if (servers.length === 1) {
+                messageParts.push(cleanBroker + ' server ' + cleanForPronunciation(servers[0]));
             } else {
-                brokerCase.append(" WHEN TRIM(BROKER_NAME) = '").append(brokerNames).append("' OR TRIM(EXP_PORT) = '")
-                        .append(expPorts).append("' THEN '").append(brokerNames).append("'\n");
-                portCase.append(" WHEN TRIM(BROKER_NAME) = '").append(brokerNames).append("' OR TRIM(EXP_PORT) = '")
-                        .append(expPorts).append("' THEN '").append(mappedPort).append("'\n");
+                let serverList = servers.map(s => cleanForPronunciation(s)).join(', ');
+                messageParts.push(cleanBroker + ' servers ' + serverList);
             }
         }
-
-        brokerCase.append(" ELSE 'UNKNOWN_BROKER'\n END\n) AS broker,\n");
-        portCase.append(" ELSE 'UNKNOWN_PORT'\n END\n) AS port");
-        return brokerCase.toString() + portCase.toString();
+        if (messageParts.length === 0) return '';
+        if (messageParts.length === 1) return 'Alert! ' + messageParts[0];
+        return 'Alert! ' + messageParts.join(', then ');
     }
 
-    private static String generateCaseStatements1() {
-        StringBuilder brokerCase = new StringBuilder("(\n CASE\n");
-        StringBuilder portCase = new StringBuilder("(\n CASE\n");
+    function getTotalCriticalCount() {
+        let count = 0;
+        for (let broker in criticalServersByBroker) {
+            if (criticalServersByBroker[broker]) count += criticalServersByBroker[broker].length;
+        }
+        return count;
+    }
 
-        for (Map.Entry<String, String> entry : brokerMapping.entrySet()) {
-            String brokerNames = entry.getKey();
-            String expPorts = entry.getValue();
-            String mappedPort = portMapping.get(entry.getKey());
+    function loadVoices() { try { voices = speechSynthesis.getVoices(); } catch(e) {} }
+    if (speechSynthesis) {
+        loadVoices();
+        if (speechSynthesis.onvoiceschanged !== undefined) speechSynthesis.onvoiceschanged = loadVoices;
+    }
 
-            List<String> brokerList = parseCommaSeparatedValues(brokerNames);
-            List<String> portList = parseCommaSeparatedValues(expPorts);
+    function getBestVoice() {
+        if (voices.length === 0) return null;
+        const preferred = ['Google UK English Female','Google US English','Microsoft David','Microsoft Zira','Samantha','Alex'];
+        for (let p of preferred) {
+            let voice = voices.find(v => v.name.includes(p));
+            if (voice) return voice;
+        }
+        return voices.find(v => v.lang && v.lang.startsWith('en'));
+    }
 
-            if (brokerNames.contains("AADHAR")) {
-                brokerCase.append(" WHEN TRIM(BROKER_NAME) IN (").append(formatList(brokerList))
-                        .append(") OR TRIM(EXP_PORT) IN (").append(formatList(portList))
-                        .append(") THEN 'AADHAR_EXP'\n");
-                portCase.append(" WHEN TRIM(BROKER_NAME) IN (").append(formatList(brokerList))
-                        .append(") OR TRIM(EXP_PORT) IN (").append(formatList(portList)).append(") THEN '")
-                        .append(mappedPort).append("'\n");
+    function updateVoiceUI() {
+        const muteIcon = document.getElementById('muteIcon');
+        const muteBtn = document.getElementById('muteBtn');
+        if (!muteIcon || !muteBtn) return;
+        if (isMuted) {
+            muteIcon.className = 'fas fa-volume-mute';
+            muteBtn.style.color = 'var(--danger)';
+        } else {
+            muteIcon.className = 'fas fa-volume-up';
+            muteBtn.style.color = getTotalCriticalCount() > 0 ? 'var(--danger)' : '';
+        }
+    }
+
+    function speakMessage(message, callback) {
+        if (!isVoiceEnabled || isMuted || !speechSynthesis || !message) {
+            if (callback) callback();
+            return false;
+        }
+        try { speechSynthesis.cancel(); } catch(e) {}
+        try {
+            const utterance = new SpeechSynthesisUtterance(message);
+            utterance.rate = 0.85;
+            utterance.pitch = 1.1;
+            utterance.volume = 1;
+            utterance.lang = 'en-US';
+            const bestVoice = getBestVoice();
+            if (bestVoice) utterance.voice = bestVoice;
+            utterance.onerror = function() { if(callback) callback(); };
+            utterance.onend = function() { if(callback) callback(); };
+            setTimeout(() => { try { speechSynthesis.speak(utterance); } catch(e) { if(callback) callback(); } }, 50);
+            return true;
+        } catch(e) {
+            if(callback) callback();
+            return false;
+        }
+    }
+
+    function playVoiceAlert() {
+        if (voicePlayCount >= MAX_VOICE_PLAYS) return;
+        if (getTotalCriticalCount() === 0) return;
+        if (!isVoiceEnabled || isMuted) return;
+        const message = buildSequentialMessage();
+        if (!message) return;
+        voicePlayCount++;
+        speakMessage(message, function() { updateVoiceUI(); });
+    }
+
+    function toggleMute() {
+        isMuted = !isMuted;
+        try {
+            localStorage.setItem('voiceMuted', isMuted);
+        } catch(e) {}
+        if (isMuted) try { speechSynthesis.cancel(); } catch(e) {}
+        updateVoiceUI();
+    }
+
+    function loadVoicePreferences() {
+        try {
+            const muted = localStorage.getItem('voiceMuted');
+            if (muted !== null) isMuted = muted === 'true';
+        } catch(e) {}
+    }
+
+    function testVoice() {
+        if (isMuted) { alert('Please unmute first'); return; }
+        speakMessage('Voice alert system is working correctly. This is a test message.',
+            function() { alert('Voice test completed!'); });
+    }
+
+    /* ============================================================
+       ✅ TIMER — modern reload (no location.reload(true))
+       ============================================================ */
+    function countdown(elementName, minutes, seconds) {
+        var element = document.getElementById(elementName);
+        if (!element) return;
+        var endTime = (+new Date) + 1000 * (60 * minutes + seconds) + 500;
+        function twoDigits(n) { return (n <= 9 ? "0" + n : n); }
+        function updateTimer() {
+            var msLeft = endTime - (+new Date);
+            if (msLeft < 1000) {
+                element.innerHTML = "...";
+                var timerEl = document.getElementById('refreshTimer');
+                if (timerEl) timerEl.classList.add('warning-state');
+                setTimeout(function() {
+                    // ✅ Modern reload — params preserve
+                    window.location.reload();
+                }, 1000);
             } else {
-                brokerCase.append(" WHEN TRIM(BROKER_NAME) = '").append(brokerNames).append("' OR TRIM(EXP_PORT) = '")
-                        .append(expPorts).append("' THEN '").append(brokerNames).append("'\n");
-                portCase.append(" WHEN TRIM(BROKER_NAME) = '").append(brokerNames).append("' OR TRIM(EXP_PORT) = '")
-                        .append(expPorts).append("' THEN '").append(mappedPort).append("'\n");
-            }
-        }
-
-        brokerCase.append(" ELSE 'UNKNOWN_BROKER'\n END\n),\n");
-        portCase.append(" ELSE 'UNKNOWN_PORT'\n END\n)");
-        return brokerCase.toString() + portCase.toString();
-    }
-
-    private static String generateDynamicOrderByClause() {
-        StringBuilder orderByClause = new StringBuilder("CASE\n");
-        for (Map.Entry<String, Integer> entry : brokerOrderMapping.entrySet()) {
-            String brokerName = entry.getKey();
-            int orderNumber = entry.getValue();
-            if (brokerName == null) continue;
-            if (brokerName.contains("AADHAR")) orderNumber = 10;
-            String[] brokerNames = brokerName.split(",");
-            for (String broker : brokerNames) {
-                String trimmedBroker = broker.trim();
-                if (!trimmedBroker.isEmpty()) {
-                    String aliasName = broker.contains("AADHAR") ? "AADHAR_EXP" : trimmedBroker;
-                    orderByClause.append(" WHEN TRIM(broker) = '")
-                            .append(aliasName)
-                            .append("' THEN ")
-                            .append(orderNumber)
-                            .append("\n");
+                var time = new Date(msLeft);
+                var hours = time.getUTCHours();
+                var mins = time.getUTCMinutes();
+                element.innerHTML = (hours ? hours + ':' + twoDigits(mins) : mins) + ':' + twoDigits(time.getUTCSeconds());
+                var timerEl = document.getElementById('refreshTimer');
+                if (timerEl) {
+                    if (msLeft < 60000) timerEl.classList.add('warning-state');
+                    else timerEl.classList.remove('warning-state');
                 }
+                setTimeout(updateTimer, time.getUTCMilliseconds() + 500);
             }
         }
-        orderByClause.append(" ELSE 999\n");
-        orderByClause.append("END");
-        return orderByClause.toString();
+        updateTimer();
     }
 
-    private static List<String> parseCommaSeparatedValues(String input) {
-        if (input == null) return new ArrayList<>();
-        return Arrays.stream(input.split(","))
-                .map(String::trim)
-                .filter(s -> !s.isEmpty())
-                .collect(Collectors.toList());
+    /* ============================================================
+       ✅ UI HELPERS
+       ============================================================ */
+    function toggleTimeFilter() {
+        var content = document.getElementById('timeFilterContent');
+        var toggle = document.querySelector('.time-filter-toggle');
+        if (content) content.classList.toggle('expanded');
+        if (toggle) toggle.classList.toggle('expanded');
     }
 
-    private static String formatList(List<String> values) {
-        if (values.isEmpty()) return "";
-        return String.join(", ", values.stream().map(val -> "'" + val + "'").toArray(String[]::new));
+    function resetTimeFilter() {
+        document.getElementById('fromDateTime').value = '';
+        document.getElementById('toDateTime').value = '';
+        document.getElementById('timeFilterForm').submit();
     }
-}
+
+    function setQuickFilter(minutes) {
+        var now = new Date();
+        var start = new Date(now.getTime() - minutes * 60000);
+        document.getElementById('fromDateTime').value = formatDateForInput(start);
+        document.getElementById('toDateTime').value = formatDateForInput(now);
+        document.querySelectorAll('.quick-filter-btn').forEach(b => b.classList.remove('active'));
+        if (window.event && window.event.target) window.event.target.classList.add('active');
+        document.getElementById('timeFilterForm').submit();
+    }
+
+    function formatDateForInput(date) {
+        var y = date.getFullYear();
+        var m = String(date.getMonth()+1).padStart(2,'0');
+        var d = String(date.getDate()).padStart(2,'0');
+        var h = String(date.getHours()).padStart(2,'0');
+        var min = String(date.getMinutes()).padStart(2,'0');
+        return y + '-' + m + '-' + d + 'T' + h + ':' + min;
+    }
+
+    function toggleBlinking() {
+        var body = document.body;
+        var icon = document.getElementById('blinkIcon');
+        if (body.classList.contains('no-blink')) {
+            body.classList.remove('no-blink');
+            if (icon) icon.className = 'fas fa-eye';
+            try { localStorage.setItem('blinkingEnabled', 'true'); } catch(e) {}
+        } else {
+            body.classList.add('no-blink');
+            if (icon) icon.className = 'fas fa-eye-slash';
+            try { localStorage.setItem('blinkingEnabled', 'false'); } catch(e) {}
+        }
+    }
+
+    function showIsolatedOnly() {
+        var cards = document.querySelectorAll('.broker-card');
+        var isolatedCount = 0;
+        cards.forEach(function(card) {
+            if (card.classList.contains('isolated')) {
+                card.style.display = 'flex';
+                isolatedCount++;
+            } else {
+                card.style.display = 'none';
+            }
+        });
+        document.getElementById('showAllBtn').style.display = 'inline-flex';
+        var container = document.getElementById('brokerCardsContainer');
+        var existing = document.getElementById('noIsolatedMessage');
+        if (isolatedCount === 0 && !existing) {
+            var div = document.createElement('div');
+            div.id = 'noIsolatedMessage';
+            div.className = 'card';
+            div.style.cssText = 'grid-column: 1 / -1; text-align: center; padding: 3rem 1.5rem;';
+            div.innerHTML = '<i class="fas fa-shield-alt" style="font-size: 3rem; color: var(--text-faint); margin-bottom: 0.9rem;"></i><h3 style="color: var(--text-secondary); margin-bottom: 0.5rem; font-size: 1.15rem;">No Isolated Brokers</h3><button class="btn primary" onclick="showAllBrokers()" style="margin-top: 1rem;"><i class="fas fa-globe"></i> Show All</button>';
+            container.appendChild(div);
+        } else if (existing && isolatedCount > 0) {
+            existing.remove();
+        }
+    }
+
+    function showSlowOnly() {
+        var cards = document.querySelectorAll('.broker-card');
+        var slowCount = 0;
+        cards.forEach(function(card) {
+            var n = parseInt(card.getAttribute('data-slow') || '0', 10);
+            if (n > 0) { card.style.display = 'flex'; slowCount++; }
+            else { card.style.display = 'none'; }
+        });
+        document.getElementById('showAllBtn').style.display = 'inline-flex';
+        var old = document.getElementById('noIsolatedMessage');
+        if (old) old.remove();
+        var container = document.getElementById('brokerCardsContainer');
+        var existing = document.getElementById('noSlowMessage');
+        if (slowCount === 0 && !existing) {
+            var div = document.createElement('div');
+            div.id = 'noSlowMessage';
+            div.className = 'card';
+            div.style.cssText = 'grid-column: 1 / -1; text-align: center; padding: 3rem 1.5rem;';
+            div.innerHTML = '<i class="fas fa-bolt" style="font-size: 3rem; color: var(--success); margin-bottom: 0.9rem;"></i><h3 style="color: var(--text-secondary); margin-bottom: 0.5rem; font-size: 1.15rem;">No Slow Brokers</h3><button class="btn primary" onclick="showAllBrokers()" style="margin-top: 1rem;"><i class="fas fa-globe"></i> Show All</button>';
+            container.appendChild(div);
+        } else if (existing && slowCount > 0) {
+            existing.remove();
+        }
+    }
+
+    function showAllBrokers() {
+        document.querySelectorAll('.broker-card').forEach(c => c.style.display = 'flex');
+        document.getElementById('showAllBtn').style.display = 'none';
+        var msg = document.getElementById('noIsolatedMessage');
+        if (msg) msg.remove();
+        var msg2 = document.getElementById('noSlowMessage');
+        if (msg2) msg2.remove();
+    }
+
+    function openNewPage() {
+        window.open('<%= request.getContextPath() + "/jsp/A_EXP_SERVERWISE_COUNT_LDAP.jsp" %>', '_blank');
+    }
+
+    /* ============================================================
+       ✅ KEYBOARD SHORTCUTS
+       ============================================================ */
+    document.addEventListener('keydown', function(e) {
+        var isRefreshKey = (e.key === 'F5') ||
+                           (e.ctrlKey && (e.key === 'r' || e.key === 'R')) ||
+                           (e.metaKey && (e.key === 'r' || e.key === 'R'));
+        if (isRefreshKey) {
+            var hasFilter = window.location.search && window.location.search.length > 1;
+            if (hasFilter) {
+                e.preventDefault();
+                window.location.href = window.location.pathname;
+                return false;
+            }
+        }
+        if (e.ctrlKey && e.key === 'b') { e.preventDefault(); toggleBlinking(); }
+        if (e.ctrlKey && e.key === 'i') { e.preventDefault(); showIsolatedOnly(); }
+        if (e.ctrlKey && e.key === 's') { e.preventDefault(); showSlowOnly(); }
+        if (e.ctrlKey && e.key === 'a') { e.preventDefault(); showAllBrokers(); }
+        if (e.ctrlKey && e.key === 'v') { e.preventDefault(); testVoice(); }
+        if (e.ctrlKey && e.key === 'm') { e.preventDefault(); toggleMute(); }
+    });
+
+    /* ============================================================
+       ✅ ON LOAD
+       ============================================================ */
+    document.addEventListener('DOMContentLoaded', function() {
+        var blinkingPref = localStorage.getItem('blinkingEnabled');
+        if (blinkingPref === 'false') {
+            document.body.classList.add('no-blink');
+            var icon = document.getElementById('blinkIcon');
+            if (icon) icon.className = 'fas fa-eye-slash';
+        }
+
+        loadVoicePreferences();
+        updateVoiceUI();
+        countdown('ten-countdown', 10, 0);
+
+        var urlParams = new URLSearchParams(window.location.search);
+        var fromP = urlParams.get('fromDateTime');
+        var toP = urlParams.get('toDateTime');
+        if (fromP && toP) {
+            var diffMinutes = Math.round((new Date(toP) - new Date(fromP)) / (1000 * 60));
+            document.querySelectorAll('.quick-filter-btn').forEach(function(btn) {
+                btn.classList.remove('active');
+                var match = btn.getAttribute('onclick') ? btn.getAttribute('onclick').match(/\d+/) : null;
+                var minutes = match ? parseInt(match[0]) : 60;
+                if (Math.abs(diffMinutes - minutes) < 5) btn.classList.add('active');
+            });
+        }
+
+        // Voice alert auto-play
+        if (getTotalCriticalCount() > 0 && !isMuted) {
+            setTimeout(playVoiceAlert, 1500);
+        }
+    });
+
+    window.addEventListener('beforeunload', function() {
+        try { speechSynthesis.cancel(); } catch(e) {}
+    });
+</script>
+
+</body>
+</html>
