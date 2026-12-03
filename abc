@@ -1,7 +1,11 @@
-SELECT b.sys_ip,COUNT(1), sum(case when TO_NUMBER(SUBSTR(TO_CHAR(b.request_DATE_TIME-a.request_DATE_TIME),18))< 0.1 then 1 else 0 end ) as BELOW_100MSEC, sum(case when TO_NUMBER(SUBSTR(TO_CHAR(b.request_DATE_TIME-a.request_DATE_TIME),18))> 5 then 1 else 0 end ) as ABOVE_FIVE_SEC FROM EISAPP.backend_log b , EISAPP.orch_api_log a WHERE a.urn=b.urn and b.sys_broker = 'CUSTOMER_SYS' and b.creation_date_time between to_date('03-DEC-2026 11:00:00','DD-MON-YYYY HH24:MI:SS') and to_date('03-DEC-2026 11:15:00','DD-MON-YYYY HH24:MI:SS') group by b.sys_ip;
-
-above five sec : threshold 50
-
+ALTER TABLE EXP_IMPACTED_SERVERS_HOURLY ADD (
+    AVG_DURATION_SEC NUMBER DEFAULT 0,
+    MAX_DURATION_SEC NUMBER DEFAULT 0
+);
+ALTER TABLE EXP_BROKER_HOURLY_STATS ADD (
+    AVG_DURATION_SEC NUMBER DEFAULT 0,
+    MAX_DURATION_SEC NUMBER DEFAULT 0
+);
 
 
 
@@ -247,22 +251,36 @@ public class HourlyExpMonitoringCron {
                         allIPs.stream().map(ip -> "'" + ip + "'").toArray(String[]::new));
             }
 
+            // ---- NEW: duration in SECONDS (avg + max) per IP ----
+            // EXTRACT(SECOND FROM interval) -> seconds (safe, no string parsing)
+            // Threshold (> 50) is handled on the UI side.
+            String durationCase =
+                    "AVG(EXTRACT(SECOND FROM (b.request_DATE_TIME - a.request_DATE_TIME))) AS AVG_DURATION_SEC,\n" +
+                    "MAX(EXTRACT(SECOND FROM (b.request_DATE_TIME - a.request_DATE_TIME))) AS MAX_DURATION_SEC";
+
             // Base query — GROUP BY moved before PIVOT requires only the
-            // dimensions; column list is unchanged from original.
+            // dimensions; column list now includes duration metrics.
             String baseQuery = "SELECT /*+ PARALLEL(4) */ * FROM (\n" +
                     "SELECT " + caseStatements + ",\n" +
-                    "TRIM(EXP_ip) AS ip,\n" +
-                    "COUNT(1) AS TOTAL_HITS\n" +
-                    "FROM eisapp.API_LOG PARTITION(" + partition + ")\n" +
-                    "WHERE API_NAME!='AmlockScreeningAck_EXP'";
+                    "TRIM(b.sys_ip) AS ip,\n" +
+                    "COUNT(1) AS TOTAL_HITS,\n" +
+                    durationCase + "\n" +
+                    "FROM EISAPP.backend_log b, EISAPP.orch_api_log a\n" +
+                    "WHERE a.urn = b.urn\n" +
+                    "  AND b.sys_broker = 'CUSTOMER_SYS'\n" +
+                    "  AND b.creation_date_time >= ? AND b.creation_date_time < ?\n" +
+                    "  AND ((b.request_DATE_TIME >= ? AND b.request_DATE_TIME < ?) " +
+                    "        OR (b.request_DATE_TIME IS NULL " +
+                    "            AND b.creation_date_time >= ? AND b.creation_date_time < ?))";
 
-            String timeCondition =
-                    " AND ((REQUEST_DATE_TIME >= ? AND REQUEST_DATE_TIME < ?) " +
-                    "OR (REQUEST_DATE_TIME IS NULL AND CREATION_DATE_TIME >= ? AND CREATION_DATE_TIME < ?))";
-
-            String query = baseQuery + timeCondition + "\n" +
-                    "GROUP BY " + caseStatements1 + ", TRIM(EXP_ip))\n" +
-                    "PIVOT (SUM(TOTAL_HITS) AS TOTAL_HITS FOR ip IN (" + IPs + "))\n" +
+            String query = baseQuery + "\n" +
+                    "GROUP BY " + caseStatements1 + ", TRIM(b.sys_ip))\n" +
+                    "PIVOT (\n" +
+                    "  SUM(TOTAL_HITS)       AS TOTAL_HITS,\n" +
+                    "  AVG(AVG_DURATION_SEC) AS AVG_DURATION_SEC,\n" +
+                    "  MAX(MAX_DURATION_SEC) AS MAX_DURATION_SEC\n" +
+                    "  FOR ip IN (" + IPs + ")\n" +
+                    ")\n" +
                     "ORDER BY \n" + orderByBroker;
 
             System.out.println(nowLabel()
@@ -277,6 +295,8 @@ public class HourlyExpMonitoringCron {
             ps.setTimestamp(2, new Timestamp(endTime.getTime()));
             ps.setTimestamp(3, new Timestamp(startTime.getTime()));
             ps.setTimestamp(4, new Timestamp(endTime.getTime()));
+            ps.setTimestamp(5, new Timestamp(startTime.getTime()));
+            ps.setTimestamp(6, new Timestamp(endTime.getTime()));
             ps.setFetchSize(FETCH_SIZE);
             ps.setQueryTimeout(QUERY_TIMEOUT_SECONDS);
 
@@ -301,15 +321,17 @@ public class HourlyExpMonitoringCron {
             System.out.println(nowLabel()
                     + " Deleted old window rows in " + sec(System.currentTimeMillis() - deleteStart));
 
-            // -------- prepare inserts --------
+            // -------- prepare inserts (NEW: AVG/MAX duration columns) --------
             String insertBrokerSQL = "INSERT INTO EXP_BROKER_HOURLY_STATS " +
                     "(RUN_START, RUN_END, BROKER, PORT, TOTAL_HITS, HEALTHY_SERVERS, WARNING_SERVERS, " +
-                    "CRITICAL_SERVERS, ISOLATED_SERVERS, TOTAL_SERVERS, STATUS, QUERY_DURATION_SEC) " +
-                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
+                    "CRITICAL_SERVERS, ISOLATED_SERVERS, TOTAL_SERVERS, STATUS, QUERY_DURATION_SEC, " +
+                    "AVG_DURATION_SEC, MAX_DURATION_SEC) " +
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
             insertBrokerStmt = reportConn.prepareStatement(insertBrokerSQL);
 
             String insertImpactedSQL = "INSERT INTO EXP_IMPACTED_SERVERS_HOURLY " +
-                    "(RUN_START, RUN_END, BROKER, IP, HITS, STATUS) VALUES (?, ?, ?, ?, ?, ?)";
+                    "(RUN_START, RUN_END, BROKER, IP, HITS, STATUS, AVG_DURATION_SEC, MAX_DURATION_SEC) " +
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?)";
             insertImpactedStmt = reportConn.prepareStatement(insertImpactedSQL);
 
             // -------- process results --------
@@ -328,24 +350,35 @@ public class HourlyExpMonitoringCron {
                 List<Map<String, String>> serverList = new ArrayList<>();
                 List<Integer> hitValues = new ArrayList<>();
 
+                double brokerAvgDur = 0.0;
+                double brokerMaxDur = 0.0;
+                int durCount = 0;
+
                 for (String ip : brokerSpecificIPs) {
-                    String columnName = "'" + ip + "'_TOTAL_HITS";
                     Map<String, String> serverInfo = new HashMap<>();
-                    int hits = 0;
-                    try {
-                        hits = rs.getInt(columnName);
-                    } catch (SQLException e) {
-                        hits = 0;
-                    }
+                    int hits = safeGetInt(rs, "'" + ip + "'_TOTAL_HITS");
+                    double avgDur = safeGetDouble(rs, "'" + ip + "'_AVG_DURATION_SEC");
+                    double maxDur = safeGetDouble(rs, "'" + ip + "'_MAX_DURATION_SEC");
+
                     totalHits += hits;
+                    if (hits > 0) {
+                        brokerAvgDur += avgDur;
+                        if (maxDur > brokerMaxDur) brokerMaxDur = maxDur;
+                        durCount++;
+                    }
+
                     serverInfo.put("ip", ip);
                     serverInfo.put("hits", String.valueOf(hits));
+                    serverInfo.put("avgDur", String.valueOf(avgDur));
+                    serverInfo.put("maxDur", String.valueOf(maxDur));
                     String[] parts = ip.split("\\.");
                     serverInfo.put("displayIP",
                             (parts.length >= 4 ? parts[2] + "." + parts[3] : ip));
                     serverList.add(serverInfo);
                     hitValues.add(hits);
                 }
+
+                if (durCount > 0) brokerAvgDur = brokerAvgDur / durCount;
 
                 int sumHits = 0;
                 int validServerCount = 0;
@@ -364,6 +397,8 @@ public class HourlyExpMonitoringCron {
                 for (Map<String, String> server : serverList) {
                     String ip = server.get("ip");
                     int serverHit = Integer.parseInt(server.get("hits"));
+                    double sAvgDur = Double.parseDouble(server.get("avgDur"));
+                    double sMaxDur = Double.parseDouble(server.get("maxDur"));
                     String status;
                     boolean isIsolated = false;
                     if (isolatedBrokers.containsKey(ip)
@@ -395,6 +430,8 @@ public class HourlyExpMonitoringCron {
                     insertImpactedStmt.setString(4, ip);
                     insertImpactedStmt.setInt(5, serverHit);
                     insertImpactedStmt.setString(6, status);
+                    insertImpactedStmt.setDouble(7, sAvgDur);
+                    insertImpactedStmt.setDouble(8, sMaxDur);
                     insertImpactedStmt.addBatch();
                 }
                 isolatedCountTotal += isolatedCount;
@@ -417,6 +454,8 @@ public class HourlyExpMonitoringCron {
                 insertBrokerStmt.setInt(10, serverList.size());
                 insertBrokerStmt.setString(11, brokerStatus);
                 insertBrokerStmt.setDouble(12, execDurationSec);
+                insertBrokerStmt.setDouble(13, brokerAvgDur);
+                insertBrokerStmt.setDouble(14, brokerMaxDur);
                 insertBrokerStmt.addBatch();
                 brokerCount++;
             }
@@ -770,5 +809,16 @@ public class HourlyExpMonitoringCron {
     private static String formatList(List<String> values) {
         if (values.isEmpty()) return "";
         return String.join(", ", values.stream().map(val -> "'" + val + "'").toArray(String[]::new));
+    }
+
+    // ---- NEW safe getters (column missing -> 0 instead of exception) ----
+    private static int safeGetInt(ResultSet rs, String col) {
+        try { return rs.getInt(col); }
+        catch (SQLException e) { return 0; }
+    }
+
+    private static double safeGetDouble(ResultSet rs, String col) {
+        try { return rs.getDouble(col); }
+        catch (SQLException e) { return 0.0; }
     }
 }
