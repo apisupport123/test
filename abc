@@ -50,6 +50,15 @@
     int impactedServers = 0;
     int isolatedServers = 0;
 
+    // ---- Slow request (> threshold sec) data — only DISPLAY, status logic unchanged ----
+    int slowThresholdSec = 50;                                   // fallback; real value comes from SLOW_THRESHOLD column
+    boolean slowDataAvailable = true;                            // false if new columns not created yet
+    Map<String, Integer> slowCountMap = new HashMap<>();         // key: broker|ip -> slow request count
+    List<Map<String, String>> slowServersList = new ArrayList<>();
+    int slowServersCount = 0;
+    int slowBrokersCount = 0;
+    int totalSlowRequests = 0;
+
     Connection reportConn = null;
     try {
         reportConn = DBUtilityAuto.getReportDBConnection();
@@ -272,11 +281,53 @@
             }
         }
 
+        // ---- Slow servers (requests > threshold sec). Separate query + own try/catch:
+        //      if the new columns are not there yet, the rest of the page still works.
+        //      Slots are overlapping 60-min windows, so MAX (not SUM) to avoid counting
+        //      the same slow request several times. ----
+        String slowSQL = "SELECT BROKER, IP, MAX(ABOVE_5S_COUNT) AS SLOW_CNT, MAX(SLOW_THRESHOLD) AS THR " +
+                "FROM EXP_IMPACTED_SERVERS_HOURLY WHERE RUN_START >= ? AND RUN_START <= ? " +
+                "GROUP BY BROKER, IP HAVING MAX(ABOVE_5S_COUNT) > 0 ORDER BY SLOW_CNT DESC";
+        try (PreparedStatement ps = reportConn.prepareStatement(slowSQL)) {
+            ps.setTimestamp(1, snappedStartTs);
+            ps.setTimestamp(2, snappedEndTs);
+            try (ResultSet rs = ps.executeQuery()) {
+                Set<String> slowBrokerSet = new HashSet<>();
+                while (rs.next()) {
+                    String broker = rs.getString("BROKER");
+                    String ip = rs.getString("IP");
+                    int slowCount = rs.getInt("SLOW_CNT");
+                    int thr = rs.getInt("THR");
+                    if (!rs.wasNull() && thr > 0) slowThresholdSec = thr;
+                    if (broker == null || ip == null) continue;
+
+                    slowCountMap.put(broker + "|" + ip, slowCount);
+                    slowBrokerSet.add(broker);
+                    totalSlowRequests += slowCount;
+
+                    String[] p = ip.split("\\.");
+                    Map<String, String> s = new HashMap<>();
+                    s.put("broker", broker);
+                    s.put("ip", ip);
+                    s.put("displayIP", p.length >= 4 ? p[2] + "." + p[3] : ip);
+                    s.put("slow", String.valueOf(slowCount));
+                    slowServersList.add(s);
+                }
+                slowServersCount = slowServersList.size();
+                slowBrokersCount = slowBrokerSet.size();
+            }
+        } catch (SQLException se) {
+            slowDataAvailable = false;
+            System.err.println("[EXP JSP] Slow-request columns not available: " + se.getMessage());
+        }
+
         // Attach server list to broker data
         for (Map<String, Object> brokerData : brokerDataList) {
             String broker = (String) brokerData.get("broker");
             List<String> ipList = (List<String>) brokerData.get("ipList");
             List<Map<String, String>> serverList = new ArrayList<>();
+            int brokerSlowServers = 0;
+            int brokerSlowRequests = 0;
             for (String ip : ipList) {
                 String key = broker + "|" + ip;
                 Map<String, String> stats = allServerStats.get(key);
@@ -291,9 +342,14 @@
                 serverInfo.put("displayIP", ip.split("\\.")[2] + "." + ip.split("\\.")[3]);
                 serverInfo.put("status", status);
                 serverInfo.put("hits", hits);
+                int slow = slowCountMap.getOrDefault(key, 0);
+                serverInfo.put("slow", String.valueOf(slow));
+                if (slow > 0) { brokerSlowServers++; brokerSlowRequests += slow; }
                 serverList.add(serverInfo);
             }
             brokerData.put("serverList", serverList);
+            brokerData.put("slowServers", brokerSlowServers);
+            brokerData.put("slowRequests", brokerSlowRequests);
         }
 
         // Sort brokers
@@ -367,6 +423,7 @@
             --primary: #F86F03; --primary-dark: #E85D00; --primary-light: #FFA41B;
             --success: #10b981; --warning: #f59e0b; --danger: #ef4444;
             --isolated: #8b5cf6; --info: #0ea5e9;
+            --slow: #db2777; --slow-soft: rgba(219, 39, 119, 0.12);
             --bg-card: #ffffff; --bg-elevated: #f8fafc; --bg-hover: #f1f5f9; --bg-footer: #f8fafc;
             --text-primary: #0f172a; --text-secondary: #334155; --text-muted: #64748b; --text-faint: #94a3b8;
             --border: #e2e8f0; --border-strong: #cbd5e1;
@@ -379,6 +436,7 @@
             --primary: #FF9A3D; --primary-dark: #F86F03; --primary-light: #FFA41B;
             --success: #34d399; --warning: #fbbf24; --danger: #f87171;
             --isolated: #a78bfa; --info: #38bdf8;
+            --slow: #f472b6; --slow-soft: rgba(244, 114, 182, 0.16);
             --bg-card: #1e293b; --bg-elevated: #293548; --bg-hover: #334155; --bg-footer: #172032;
             --text-primary: #f1f5f9; --text-secondary: #cbd5e1; --text-muted: #94a3b8; --text-faint: #64748b;
             --border: #334155; --border-strong: #475569;
@@ -444,7 +502,7 @@
         .stats-bar {
             background: var(--bg-card); border: 1px solid var(--border);
             border-radius: 14px; padding: 0.7rem 1rem;
-            display: grid; grid-template-columns: repeat(6, minmax(0, 1fr));
+            display: grid; grid-template-columns: repeat(7, minmax(0, 1fr));
             gap: 0.6rem; margin-bottom: 16px; box-shadow: var(--shadow-sm);
         }
         .stat-mini {
@@ -470,6 +528,10 @@
         .stat-mini.warning .stat-mini-icon { background: var(--warning); }
         .stat-mini.healthy .stat-mini-icon { background: var(--success); }
         .stat-mini.isolated .stat-mini-icon { background: var(--isolated); }
+        .stat-mini.slow { border-left-color: var(--slow); }
+        .stat-mini.slow .stat-mini-icon { background: var(--slow); }
+        .stat-mini.slow.active-alert { background: var(--slow-soft); }
+        .stat-mini-sub { font-size: 0.68rem; color: var(--slow); font-weight: 700; margin-top: 2px; white-space: nowrap; }
         .stat-mini-text { display: flex; flex-direction: column; min-width: 0; }
         .stat-mini-value { font-size: 1.3rem; font-weight: 800; line-height: 1; }
         .stat-mini-label { font-size: 0.72rem; color: var(--text-muted); font-weight: 700; text-transform: uppercase; letter-spacing: 0.04em; margin-top: 2px; }
@@ -619,7 +681,7 @@
 
         .broker-body { padding: 0.9rem 1.1rem; flex: 1; display: flex; flex-direction: column; gap: 0.9rem; }
         .server-stats {
-            display: grid; grid-template-columns: repeat(5, minmax(0, 1fr));
+            display: grid; grid-template-columns: repeat(6, minmax(0, 1fr));
             gap: 0.4rem; padding-bottom: 0.85rem; border-bottom: 1px solid var(--border);
         }
         .server-stat {
@@ -637,6 +699,7 @@
             padding: 0.55rem 0.7rem; background: var(--bg-elevated);
             border-radius: 0.5rem; font-size: 0.85rem;
             border-left: 3px solid var(--border-strong); min-width: 0;
+            position: relative;
         }
         .server-item:hover { background: var(--bg-hover); transform: translateX(2px); }
         .server-ip {
@@ -691,10 +754,72 @@
         .no-impacted p { margin-bottom: 0.2rem; font-weight: 700; color: var(--text-secondary); }
         .no-impacted small { color: var(--text-faint); font-size: 0.78rem; }
 
+        /* ===== SLOW REQUESTS (> threshold sec) ===== */
+        .impacted-section.slow { border-left-color: var(--slow); }
+        .impacted-title.slow { color: var(--slow); }
+        .impacted-count.slow { background: var(--slow); }
+        .impacted-server-item.slow::before { background: var(--slow); }
+        .impacted-hits.slow { background: var(--slow); }
+        .slow-note {
+            font-size: 0.75rem; color: var(--text-muted); font-weight: 600;
+            padding: 0.5rem 1rem; border-bottom: 1px dashed var(--border);
+            background: var(--bg-card);
+        }
+        .slow-note b { color: var(--slow); }
+        .slow-bar-track { height: 5px; border-radius: 3px; background: var(--border); margin-top: 0.35rem; overflow: hidden; }
+        .slow-bar-fill { height: 100%; background: var(--slow); border-radius: 3px; }
+        .slow-row { display: flex; flex-direction: column; flex: 1; min-width: 0; }
+        .slow-row-top { display: flex; align-items: center; justify-content: space-between; gap: 0.5rem; }
+
+        .slow-chip {
+            display: inline-flex; align-items: center; gap: 0.3rem;
+            padding: 0.25rem 0.6rem; border-radius: 999px;
+            font-size: 0.7rem; font-weight: 800;
+            background: var(--slow-soft); color: var(--slow);
+            border: 1px solid var(--slow); white-space: nowrap;
+        }
+        .broker-card.has-slow { box-shadow: 0 0 0 2px var(--slow-soft), var(--shadow-sm); }
+        .broker-card.has-slow .broker-footer { color: var(--slow); }
+
+        .server-item.slow { border-left-color: var(--slow); background: var(--slow-soft); padding-top: 0.9rem; }
+        .server-slow-tag {
+            position: absolute; top: -1px; right: 6px;
+            font-size: 0.62rem; font-weight: 800;
+            color: #fff; background: var(--slow);
+            padding: 0.05rem 0.4rem; border-radius: 0 0 0.35rem 0.35rem;
+            letter-spacing: 0.02em;
+        }
+        body:not(.no-blink) .server-item.slow .server-slow-tag { animation: slowPulse 1.6s ease-in-out infinite; }
+        @keyframes slowPulse { 0%,100% { opacity: 1; } 50% { opacity: 0.55; } }
+        /* Whole slow server box blinks (eye button / Ctrl+B se band hota hai) */
+        body:not(.no-blink) .server-item.slow { animation: slowServerBlink 1.2s ease-in-out infinite; }
+        @keyframes slowServerBlink {
+            0%, 100% { background: var(--slow-soft); box-shadow: 0 0 0 0 transparent; }
+            50%      { background: var(--slow); box-shadow: 0 0 10px 2px var(--slow); }
+        }
+        body:not(.no-blink) .server-item.slow .server-ip,
+        body:not(.no-blink) .server-item.slow .server-hits { animation: slowTextBlink 1.2s ease-in-out infinite; }
+        @keyframes slowTextBlink { 0%, 100% { color: inherit; } 50% { color: #fff; } }
+
+        .btn.slow { background: var(--slow); color: white; border-color: var(--slow); }
+        .btn.slow:hover { color: white; opacity: 0.9; }
+
+        .legend-row {
+            display: flex; flex-wrap: wrap; gap: 0.5rem 0.9rem;
+            padding: 0.6rem 0.9rem;
+            font-size: 0.75rem; font-weight: 700; color: var(--text-muted);
+            border-top: 1px solid var(--border);
+        }
+        .legend-row span { display: inline-flex; align-items: center; gap: 0.35rem; }
+        .legend-dot { width: 10px; height: 10px; border-radius: 3px; display: inline-block; }
+
         .impacted-content::-webkit-scrollbar { width: 8px; }
         .impacted-content::-webkit-scrollbar-track { background: var(--scrollbar-track); border-radius: 4px; }
         .impacted-content::-webkit-scrollbar-thumb { background: var(--scrollbar-thumb); border-radius: 4px; }
 
+        @media (max-width: 1400px) {
+            .stats-bar { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+        }
         @media (max-width: 1200px) {
             .stats-bar { grid-template-columns: repeat(3, minmax(0, 1fr)); }
             .main-content { grid-template-columns: 340px minmax(0, 1fr); }
@@ -790,6 +915,17 @@
             <span class="stat-mini-label">Healthy</span>
         </div>
     </div>
+    <div class="stat-mini slow <%= slowServersCount > 0 ? "active-alert" : "" %>"
+         title="Servers having at least one request slower than <%=slowThresholdSec%> sec (API to Orch)">
+        <div class="stat-mini-icon"><i class="fas fa-hourglass-half"></i></div>
+        <div class="stat-mini-text">
+            <span class="stat-mini-value"><%= slowDataAvailable ? String.valueOf(slowServersCount) : "-" %></span>
+            <span class="stat-mini-label">Slow &gt;<%=slowThresholdSec%>s</span>
+            <% if (slowDataAvailable && slowServersCount > 0) { %>
+            <span class="stat-mini-sub"><%=String.format("%,d", totalSlowRequests)%> req / <%=slowBrokersCount%> brokers</span>
+            <% } %>
+        </div>
+    </div>
 </div>
 
 <!-- MAIN -->
@@ -832,7 +968,64 @@
             <div class="controls-row">
                 <button class="btn primary" onclick="openNewPage()"><i class="fas fa-exchange-alt"></i> SYS</button>
                 <button class="btn isolated" onclick="showIsolatedOnly()"><i class="fas fa-shield-alt"></i> ISO Only</button>
+                <button class="btn slow" onclick="showSlowOnly()"><i class="fas fa-hourglass-half"></i> Slow Only</button>
                 <button class="btn success" onclick="showAllBrokers()" id="showAllBtn" style="display: none;"><i class="fas fa-globe"></i> All</button>
+            </div>
+            <div class="legend-row">
+                <span><i class="legend-dot" style="background: var(--success);"></i> Healthy</span>
+                <span><i class="legend-dot" style="background: var(--warning);"></i> Low hits</span>
+                <span><i class="legend-dot" style="background: var(--danger);"></i> 0 hits</span>
+                <span><i class="legend-dot" style="background: var(--isolated);"></i> Isolated</span>
+                <span><i class="legend-dot" style="background: var(--slow);"></i> Request &gt; <%=slowThresholdSec%>s</span>
+            </div>
+        </div>
+
+        <!-- SLOW SERVERS (requests > threshold sec) -->
+        <div class="card impacted-section slow">
+            <div class="impacted-header">
+                <div class="impacted-title slow"><i class="fas fa-hourglass-half"></i> Slow Servers &gt; <%=slowThresholdSec%>s
+                    <span class="impacted-count slow"><%= slowDataAvailable ? String.valueOf(slowServersCount) : "-" %></span>
+                </div>
+            </div>
+            <div class="slow-note">
+                Count = requests where <b>API &rarr; Orch</b> took more than <b><%=slowThresholdSec%> sec</b>
+                (highest value in any 1-hour slot of the selected range).
+            </div>
+            <div class="impacted-content">
+                <% if (!slowDataAvailable) { %>
+                <div class="no-impacted">
+                    <i class="fas fa-database" style="color: var(--text-faint);"></i>
+                    <p>Slow data not available</p>
+                    <small>ABOVE_5S_COUNT / SLOW_THRESHOLD columns missing</small>
+                </div>
+                <% } else if (slowServersCount > 0) {
+                       int maxSlow = 1;
+                       for (Map<String, String> s : slowServersList) maxSlow = Math.max(maxSlow, Integer.parseInt(s.get("slow")));
+                %>
+                <div class="impacted-list">
+                    <% for (Map<String, String> server : slowServersList) {
+                           int slowVal = Integer.parseInt(server.get("slow"));
+                           int pct = Math.max(4, (int) Math.round(slowVal * 100.0 / maxSlow));
+                    %>
+                    <div class="impacted-server-item slow" data-full-ip="<%=server.get("ip")%>">
+                        <div class="slow-row">
+                            <div class="slow-row-top">
+                                <span class="impacted-broker"><%=server.get("broker")%></span>
+                                <span class="impacted-ip"><%=server.get("displayIP")%></span>
+                                <span class="impacted-hits slow" title="<%=slowVal%> requests took more than <%=slowThresholdSec%> sec"><%=String.format("%,d", slowVal)%></span>
+                            </div>
+                            <div class="slow-bar-track"><div class="slow-bar-fill" style="width: <%=pct%>%;"></div></div>
+                        </div>
+                    </div>
+                    <% } %>
+                </div>
+                <% } else { %>
+                <div class="no-impacted">
+                    <i class="fas fa-bolt" style="color: var(--success);"></i>
+                    <p>No Slow Requests</p>
+                    <small>Every request was under <%=slowThresholdSec%> sec</small>
+                </div>
+                <% } %>
             </div>
         </div>
 
@@ -912,8 +1105,10 @@
                         int isolatedCount = (Integer) brokerData.get("isolatedCount");
                         int serverCount = (Integer) brokerData.get("serverCount");
                         int healthyCount = (Integer) brokerData.get("healthyCount");
+                        int brokerSlowServers = (Integer) brokerData.getOrDefault("slowServers", 0);
+                        int brokerSlowRequests = (Integer) brokerData.getOrDefault("slowRequests", 0);
             %>
-                <div class="broker-card <%= brokerStatus %>" data-status="<%= brokerStatus %>" data-broker="<%= broker %>">
+                <div class="broker-card <%= brokerStatus %> <%= brokerSlowServers > 0 ? "has-slow" : "" %>" data-status="<%= brokerStatus %>" data-broker="<%= broker %>" data-slow="<%= brokerSlowServers %>">
                     <div class="broker-header">
                         <div class="broker-info">
                             <div class="broker-name"><span class="status-indicator <%= brokerStatus %>"></span><%= broker != null ? broker : "Unknown" %></div>
@@ -923,6 +1118,11 @@
                             <div class="status-badge <%= brokerStatus %>"><%= brokerStatus.equals("healthy") ? "Healthy" : brokerStatus.equals("warning") ? "Warning" : brokerStatus.equals("critical") ? "Critical" : "Isolated" %></div>
                             <div class="total-hits"><%= String.format("%,d", totalHits) %></div>
                             <div class="total-hits-label">Total Hits</div>
+                            <% if (brokerSlowServers > 0) { %>
+                            <span class="slow-chip" title="<%=brokerSlowRequests%> requests slower than <%=slowThresholdSec%> sec on <%=brokerSlowServers%> server(s)">
+                                <i class="fas fa-hourglass-half"></i> <%=String.format("%,d", brokerSlowRequests)%> &gt;<%=slowThresholdSec%>s
+                            </span>
+                            <% } %>
                         </div>
                     </div>
                     <div class="broker-body">
@@ -932,6 +1132,7 @@
                             <div class="server-stat"><div class="server-stat-value" style="color: var(--warning);"><%= warningCount %></div><div class="server-stat-label">Warn</div></div>
                             <div class="server-stat"><div class="server-stat-value" style="color: var(--danger);"><%= criticalCount %></div><div class="server-stat-label">Crit</div></div>
                             <div class="server-stat"><div class="server-stat-value" style="color: var(--isolated);"><%= isolatedCount %></div><div class="server-stat-label">ISO</div></div>
+                            <div class="server-stat" title="Servers with requests slower than <%=slowThresholdSec%> sec"><div class="server-stat-value" style="color: var(--slow);"><%= brokerSlowServers %></div><div class="server-stat-label">Slow</div></div>
                         </div>
                         <div class="server-list">
                             <%
@@ -940,8 +1141,12 @@
                                     String displayIP = server.get("displayIP");
                                     String hits = server.get("hits");
                                     String status = server.get("status");
+                                    int serverSlow = 0;
+                                    try { serverSlow = Integer.parseInt(server.get("slow")); } catch (Exception ex) { serverSlow = 0; }
+                                    String tip = ip + (serverSlow > 0 ? " | " + serverSlow + " requests > " + slowThresholdSec + "s" : "");
                             %>
-                                <div class="server-item" data-full-ip="<%= ip %>">
+                                <div class="server-item <%= serverSlow > 0 ? "slow" : "" %>" data-full-ip="<%= tip %>">
+                                    <% if (serverSlow > 0) { %><span class="server-slow-tag"><i class="fas fa-hourglass-half"></i> <%= serverSlow %></span><% } %>
                                     <span class="server-ip"><span class="status-indicator <%= status %>"></span><%= displayIP %></span>
                                     <span class="server-hits <%= status %>">
                                         <% if (status.equals("isolated")) { %>ISO<% } else { %><%= String.format("%,d", Integer.parseInt(hits)) %><% } %>
@@ -954,6 +1159,9 @@
                     </div>
                     <div class="broker-footer">
                         <span><i class="far fa-clock"></i> <%=runTimeDisplay%></span>
+                        <% if (brokerSlowServers > 0) { %>
+                        <span><i class="fas fa-hourglass-half"></i> <%=brokerSlowServers%>/<%=serverCount%> servers slow</span>
+                        <% } %>
                     </div>
                 </div>
             <%
@@ -1093,12 +1301,39 @@ function showIsolatedOnly() {
         container.appendChild(div);
     } else if (existing && isolatedCount > 0) existing.remove();
 }
+/* ============ SLOW FILTER ============ */
+function showSlowOnly() {
+    var cards = document.querySelectorAll('.broker-card');
+    var slowCount = 0;
+    cards.forEach(function(card) {
+        var n = parseInt(card.getAttribute('data-slow') || '0', 10);
+        if (n > 0) { card.style.display = 'flex'; slowCount++; }
+        else card.style.display = 'none';
+    });
+    var showAllBtn = document.getElementById('showAllBtn');
+    if (showAllBtn) showAllBtn.style.display = 'inline-flex';
+    var old = document.getElementById('noIsolatedMessage');
+    if (old) old.remove();
+    var container = document.getElementById('brokerCardsContainer');
+    var existing = document.getElementById('noSlowMessage');
+    if (slowCount === 0 && !existing) {
+        var div = document.createElement('div');
+        div.id = 'noSlowMessage';
+        div.className = 'card';
+        div.style.cssText = 'grid-column: 1 / -1; text-align: center; padding: 3rem 1.5rem;';
+        div.innerHTML = '<i class="fas fa-bolt" style="font-size: 3rem; color: var(--success); margin-bottom: 0.9rem;"></i><h3 style="color: var(--text-secondary);">No Slow Brokers</h3><button class="btn primary" onclick="showAllBrokers()" style="margin-top: 1rem;"><i class="fas fa-globe"></i> Show All</button>';
+        container.appendChild(div);
+    } else if (existing && slowCount > 0) existing.remove();
+}
+
 function showAllBrokers() {
     document.querySelectorAll('.broker-card').forEach(c => c.style.display = 'flex');
     var showAllBtn = document.getElementById('showAllBtn');
     if (showAllBtn) showAllBtn.style.display = 'none';
     var msg = document.getElementById('noIsolatedMessage');
     if (msg) msg.remove();
+    var msg2 = document.getElementById('noSlowMessage');
+    if (msg2) msg2.remove();
 }
 
 /* ============ OPEN SYS PAGE ============ */
@@ -1115,6 +1350,7 @@ document.addEventListener('keydown', function(e) {
     }
     if (e.ctrlKey && e.key === 'b') { e.preventDefault(); toggleBlinking(); }
     if (e.ctrlKey && e.key === 'i') { e.preventDefault(); showIsolatedOnly(); }
+    if (e.ctrlKey && e.key === 's') { e.preventDefault(); showSlowOnly(); }
     if (e.ctrlKey && e.key === 'a') { e.preventDefault(); showAllBrokers(); }
 });
 
